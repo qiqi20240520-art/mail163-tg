@@ -4,7 +4,8 @@
 每 5 分钟由 GitHub Actions 运行：只读检查 163 收件箱，把新邮件（含图片和识别文字）发到你的 Telegram 机器人私聊。
 只读：EXAMINE（readonly SELECT）+ BODY.PEEK[]，不修改、不删除、不标记已读。
 公开日志里只输出数量和通用错误类别，不输出寄件人、主题、识别文字、邮箱地址、Token 或 Chat ID。
-所有配置来自环境变量（仓库 Secrets / Variables），没有任何交互输入。"""
+所有配置来自环境变量（仓库 Secrets / Variables），没有任何交互输入。
+v13：多人使用——管理员（TG_CHAT_ID）审核同意后，其他人才能使用；未授权的人收不到任何邮件内容。"""
 import email
 import imaplib
 import json
@@ -557,6 +558,8 @@ def classify_command(text):
         return "recent"
     if cmd == "/start":
         return "start"
+    if cmd == "/users":
+        return "users"
     return None
 
 
@@ -570,10 +573,162 @@ def authorized(upd, chat_id):
     return msg
 
 
+# ---------------- v13：多人使用（管理员审核） ----------------
+# 管理员 = Secrets 里的 TG_CHAT_ID，永远有权限。其他人第一次找机器人说话（或按按钮）会通知管理员，
+# 管理员点「同意 / 拒绝」。已授权名单只保存数字 ID 和时间（不保存姓名、用户名），放在 .state/state.json；
+# 状态丢失时名单为空，只有管理员能用（失败时关闭，不会误给陌生人权限）。
+
+PENDING_TTL = 7 * 24 * 3600        # 待审核申请 7 天后失效，对方可再次申请
+REJECT_COOLDOWN = 24 * 3600        # 被拒绝（或被踢除）后 24 小时内忽略对方的消息
+MAX_PENDING = 30                   # 同时待审核的申请上限，防止被刷屏
+MAX_USERS_LISTED = 40
+USER_STATE_KEYS = ("authorized", "pending", "rejected", "user_selected")
+REQUEST_PREFIXES = ("有人申请使用：", "✅ 已同意：", "❌ 已拒绝：", "🚫 已踢除：", "⚠️ 申请已失效：", "👤 ")
+
+
+def owner_id():
+    return str(SECRETS.get("TG_CHAT_ID", "")).strip()
+
+
+def _id_dict(state, key):
+    v = (state or {}).get(key)
+    return v if isinstance(v, dict) else {}
+
+
+def authorized_ids(state):
+    """已授权的普通用户 ID（不含管理员），按授权时间排序。"""
+    d = _id_dict(state, "authorized")
+    own = owner_id()
+    ids = [k for k in d if re.fullmatch(r"\d{1,20}", str(k)) and str(k) != own]
+    def _since(k):
+        v = d.get(k)
+        try:
+            return float(v.get("since", 0)) if isinstance(v, dict) else 0.0
+        except (TypeError, ValueError):
+            return 0.0
+    return sorted(ids, key=lambda k: (_since(k), k))
+
+
+def recipient_ids(state):
+    """新邮件推送对象：管理员在最前面，然后是所有已授权用户。"""
+    return [owner_id()] + authorized_ids(state)
+
+
+def selected_account_for(state, chat):
+    """某个用户当前选择的邮箱：管理员沿用原来的 selected，其他人存在 user_selected 里。"""
+    if str(chat) == owner_id():
+        sel = (state or {}).get("selected")
+    else:
+        sel = _id_dict(state, "user_selected").get(str(chat))
+    for e, c in ACCOUNTS:
+        if account_key(e) == sel:
+            return (e, c)
+    return ACCOUNTS[0]
+
+
+def display_name_of(frm):
+    name = " ".join(x for x in ((frm.get("first_name") or ""), (frm.get("last_name") or "")) if x).strip()
+    name = re.sub(r"[\x00-\x1f\x7f]", " ", name).strip()[:40]
+    return name or "(无名称)"
+
+
+class GuardTG:
+    """出站保险：只允许发给管理员和已授权用户（读取磁盘上最新名单）；
+    给申请人的状态消息要用 allow() 临时放行。"""
+
+    def __init__(self, tg):
+        self.tg = tg
+        self._extra = set()
+        self.blocked = 0
+
+    def __getattr__(self, name):
+        return getattr(self.tg, name)
+
+    def allow(self, uid):
+        guard = self
+
+        class _Ctx:
+            def __enter__(self_inner):
+                guard._extra.add(str(uid))
+
+            def __exit__(self_inner, *a):
+                guard._extra.discard(str(uid))
+                return False
+        return _Ctx()
+
+    def allowed(self):
+        ids = set([owner_id()])
+        ids.update(authorized_ids(load_state()))
+        ids.update(self._extra)
+        return ids
+
+    def call(self, method, data=None, files=None, timeout=60):
+        if isinstance(data, dict) and "chat_id" in data:
+            if str(data["chat_id"]) not in self.allowed():
+                self.blocked += 1
+                raise fr.TGError("发送对象未授权")
+        return self.tg.call(method, data, files=files, timeout=timeout)
+
+
+class FanoutTG:
+    """把「发给管理员」的每一次发送，同样发给所有已授权用户。
+    管理员发送失败会照常报错（该封邮件下次重试）；其他人发送失败只计数，不影响别人。"""
+
+    METHODS = ("sendMessage", "sendPhoto", "sendDocument")
+
+    def __init__(self, tg, ids):
+        self.tg = tg
+        self.ids = list(ids)
+        self.failed = 0
+
+    def __getattr__(self, name):
+        return getattr(self.tg, name)
+
+    @staticmethod
+    def _rewind(files):
+        for v in (files or {}).values():
+            fobj = v[1] if isinstance(v, (tuple, list)) and len(v) > 1 else v
+            try:
+                fobj.seek(0)
+            except Exception:
+                pass
+
+    def call(self, method, data=None, files=None, timeout=60):
+        if (method not in self.METHODS or not isinstance(data, dict) or not self.ids
+                or str(data.get("chat_id")) != self.ids[0]):
+            return self.tg.call(method, data, files=files, timeout=timeout)
+        result = None
+        owner_err = None
+        for i, cid in enumerate(self.ids):
+            d = dict(data)
+            d["chat_id"] = cid
+            self._rewind(files)
+            try:
+                r = self.tg.call(method, d, files=files, timeout=timeout)
+                if i == 0:
+                    result = r
+            except Exception as e:
+                if i == 0:
+                    owner_err = e
+                else:
+                    self.failed += 1
+        if owner_err is not None:
+            raise owner_err
+        return result
+
+
+def _strip_prefix(text):
+    t = text or ""
+    for p in REQUEST_PREFIXES:
+        if t.startswith(p):
+            return t[len(p):]
+    return t
+
+
 class Bot:
     def __init__(self, tg, chat_id):
         self.tg = tg
-        self.chat_id = chat_id
+        self.chat_id = chat_id          # 管理员（TG_CHAT_ID）
         self.conflict = False
         self.replies = 0
         self.recent_requests = 0
@@ -594,17 +749,19 @@ class Bot:
                 log("提示：读取 Telegram 消息失败（%s）" % ("HTTP %s" % e.code if e.code else "网络"))
             return None
 
-    def show_keyboard(self):
-        ok = tg_send_text_kb(self.tg, self.chat_id,
+    def show_keyboard(self, chat=None):
+        chat = chat or self.chat_id
+        ok = tg_send_text_kb(self.tg, chat,
                              "👋 已就绪。点下方「%s」按钮，或发送 /recent，可查看收件箱最近 5 封邮件；「%s」可选择查看哪个邮箱。"
                              % (BUTTON_TEXT, SWITCH_TEXT))
         if ok:
             self.replies += 1
         return ok
 
-    def reply_recent5(self):
+    def reply_recent5(self, chat=None):
+        chat = chat or self.chat_id
         self.recent_requests += 1
-        account = selected_account(prepare_accounts_state(load_state()))
+        account = selected_account_for(prepare_accounts_state(load_state()), chat)
         addr = account[0]
         CURRENT["label"] = addr
         SEEN.clear()
@@ -612,19 +769,19 @@ class Bot:
         M, err = connect_and_login(account)
         if err:
             CURRENT["label"] = None
-            tg_send_text_kb(self.tg, self.chat_id, "⚠️ 暂时无法读取邮箱（📮 %s）：%s。请稍后再试。" % (addr, err))
+            tg_send_text_kb(self.tg, chat, "⚠️ 暂时无法读取邮箱（📮 %s）：%s。请稍后再试。" % (addr, err))
             return
         img_dir = tempfile.mkdtemp(prefix="mail163_recent_")
         try:
             typ, _ = M.select("INBOX", readonly=True)
             if typ != "OK":
-                tg_send_text_kb(self.tg, self.chat_id, "⚠️ 暂时无法打开收件箱，请稍后再试。")
+                tg_send_text_kb(self.tg, chat, "⚠️ 暂时无法打开收件箱，请稍后再试。")
                 return
             uids = uid_search_all(M)[-5:][::-1]  # 最新在前
             if not uids:
-                tg_send_text_kb(self.tg, self.chat_id, "📭 📮 邮箱：%s\n收件箱里没有邮件。" % addr)
+                tg_send_text_kb(self.tg, chat, "📭 📮 邮箱：%s\n收件箱里没有邮件。" % addr)
                 return
-            tg_send_text_kb(self.tg, self.chat_id, "📬 最近 5 封 · 📮 邮箱：%s" % addr)
+            tg_send_text_kb(self.tg, chat, "📬 最近 5 封 · 📮 邮箱：%s" % addr)
             tess = fr.find_tesseract()
             lang = "chi_sim+eng"
             if tess:
@@ -642,7 +799,7 @@ class Bot:
                 raw = fetch_body(M, uid)
                 if not raw:
                     continue
-                ok, ph, v = send_recent_mail(self.tg, self.chat_id, i, raw, img_dir, tess, lang, uid)
+                ok, ph, v = send_recent_mail(self.tg, chat, i, raw, img_dir, tess, lang, uid)
                 if not ok:
                     break
                 shown += 1
@@ -650,12 +807,12 @@ class Bot:
                 img_total += count_images(raw)
                 att_total += count_attachments(raw)
                 counts[v] = counts.get(v, 0) + 1
-            tg_send_text_kb(self.tg, self.chat_id,
+            tg_send_text_kb(self.tg, chat,
                             summary_text("📊 最近5封汇总", addr, counts, img_total, att_total))
             self.replies += 1
         except Exception as e:
             log("错误：回复最近邮件时出错（%s）" % type(e).__name__)
-            tg_send_text_kb(self.tg, self.chat_id, "⚠️ 读取最近邮件时出错，请稍后再试。")
+            tg_send_text_kb(self.tg, chat, "⚠️ 读取最近邮件时出错，请稍后再试。")
         finally:
             CURRENT["label"] = None
             shutil.rmtree(img_dir, ignore_errors=True)
@@ -664,27 +821,244 @@ class Bot:
             except Exception:
                 pass
 
-
-    def show_switch(self):
+    def show_switch(self, chat=None):
+        chat = chat or self.chat_id
         st = prepare_accounts_state(load_state())
-        cur = selected_account(st)[0]
+        cur = selected_account_for(st, chat)[0]
         rows = []
         for n, (e, _c) in enumerate(ACCOUNTS, 1):
             mark = "✅ " if e == cur else ""
             rows.append([{"text": "%s%d. %s" % (mark, n, e), "callback_data": "mb:" + account_key(e)}])
         try:
-            self.tg.call("sendMessage", {"chat_id": self.chat_id,
+            self.tg.call("sendMessage", {"chat_id": chat,
                                          "text": "🔀 请选择要查看「%s」的邮箱（当前：%s）" % (BUTTON_TEXT, cur),
                                          "reply_markup": json.dumps({"inline_keyboard": rows}, ensure_ascii=False)})
             self.replies += 1
         except fr.TGError:
             pass
 
+    # ---------- v13：权限 ----------
+
+    def _answer(self, cqid, text=None):
+        data = {"callback_query_id": cqid}
+        if text:
+            data["text"] = text[:190]
+        try:
+            self.tg.call("answerCallbackQuery", data)
+        except fr.TGError:
+            pass
+
+    def _edit_owner_msg(self, msg, text, buttons=None):
+        data = {"chat_id": self.chat_id, "message_id": msg.get("message_id"), "text": text}
+        if buttons:
+            data["reply_markup"] = json.dumps({"inline_keyboard": buttons}, ensure_ascii=False)
+        try:
+            self.tg.call("editMessageText", data)
+        except fr.TGError:
+            pass
+
+    def _notify_user(self, uid, text, keyboard=False, remove_keyboard=False):
+        """给某个用户发状态消息（申请已收到、通过、拒绝、被移除）。"""
+        data = {"chat_id": uid, "text": text}
+        if keyboard:
+            data = with_keyboard(data)
+        elif remove_keyboard:
+            data["reply_markup"] = json.dumps({"remove_keyboard": True})
+        try:
+            with self.tg.allow(uid):
+                self.tg.call("sendMessage", data)
+            return True
+        except fr.TGError:
+            return False
+
+    def request_access(self, uid, frm):
+        """陌生人第一次说话 / 按按钮：通知管理员审核（每人同时只有一条待审核申请）。"""
+        st = load_state() or {}
+        now = time.time()
+        pend = st.get("pending") if isinstance(st.get("pending"), dict) else {}
+        rej = st.get("rejected") if isinstance(st.get("rejected"), dict) else {}
+        try:
+            if now - float(pend.get(uid, 0) or 0) < PENDING_TTL and uid in pend:
+                return  # 已在待审核，忽略重复
+            if uid in rej and now - float(rej.get(uid, 0) or 0) < REJECT_COOLDOWN:
+                return  # 刚被拒绝 / 踢除，冷却期内忽略
+        except (TypeError, ValueError):
+            pass
+        for k in [k for k, v in pend.items() if not isinstance(v, (int, float)) or now - float(v) >= PENDING_TTL]:
+            pend.pop(k, None)
+        if len(pend) >= MAX_PENDING:
+            log("提示：待审核申请已达上限，忽略新的申请")
+            return
+        uname = frm.get("username")
+        text = "有人申请使用：%s (%s) ID %s" % (display_name_of(frm), ("@" + str(uname)) if uname else "无用户名", uid)
+        buttons = [[{"text": "✅ 同意", "callback_data": "ap:" + uid}, {"text": "❌ 拒绝", "callback_data": "rj:" + uid}]]
+        try:
+            self.tg.call("sendMessage", {"chat_id": self.chat_id, "text": text,
+                                         "reply_markup": json.dumps({"inline_keyboard": buttons}, ensure_ascii=False)})
+        except fr.TGError:
+            log("提示：向管理员发送审核申请失败")
+            return
+        st["pending"] = pend
+        pend[uid] = now
+        rej.pop(uid, None)
+        st["rejected"] = rej
+        save_state(st)
+        self._notify_user(uid, "已向管理员申请使用，请等待审核。")
+        log("收到 1 个新的使用申请")
+
+    def show_users(self):
+        st = load_state() or {}
+        ids = authorized_ids(st)
+        if not ids:
+            tg_send_text_kb(self.tg, self.chat_id, "👥 目前没有其他已授权用户（管理员始终可用）。")
+            return
+        tg_send_text_kb(self.tg, self.chat_id, "👥 已授权用户 %d 人（管理员始终可用）：" % len(ids))
+        for uid in ids[:MAX_USERS_LISTED]:
+            name, uname = "(无法获取名称)", "无用户名"
+            try:
+                info = self.tg.call("getChat", {"chat_id": uid})
+                if isinstance(info, dict):
+                    name = display_name_of(info)
+                    if info.get("username"):
+                        uname = "@" + str(info["username"])
+            except fr.TGError:
+                pass
+            try:
+                self.tg.call("sendMessage", {
+                    "chat_id": self.chat_id, "text": "👤 %s (%s) ID %s" % (name, uname, uid),
+                    "reply_markup": json.dumps({"inline_keyboard": [[{"text": "踢除", "callback_data": "kk:" + uid}]]},
+                                               ensure_ascii=False)})
+            except fr.TGError:
+                pass
+        if len(ids) > MAX_USERS_LISTED:
+            tg_send_text_kb(self.tg, self.chat_id, "（只显示前 %d 人）" % MAX_USERS_LISTED)
+        self.replies += 1
+
+    def admin_action(self, cq, data):
+        """管理员按「同意 / 拒绝 / 踢除」。调用前已确认按键的人就是管理员本人。"""
+        cqid = cq.get("id")
+        msg = cq.get("message") or {}
+        act, _, target = data.partition(":")
+        if not re.fullmatch(r"\d{1,20}", target) or target == owner_id():
+            self._answer(cqid, "无效操作。")
+            return
+        base = _strip_prefix(msg.get("text") or "")
+        st = load_state() or {}
+        auth = st.get("authorized") if isinstance(st.get("authorized"), dict) else {}
+        pend = st.get("pending") if isinstance(st.get("pending"), dict) else {}
+        rej = st.get("rejected") if isinstance(st.get("rejected"), dict) else {}
+        usel = st.get("user_selected") if isinstance(st.get("user_selected"), dict) else {}
+        now = time.time()
+        if act == "ap":
+            if target in auth:
+                self._answer(cqid, "该用户已经是授权用户。")
+                self._edit_owner_msg(msg, "✅ 已同意：" + base)
+            elif target in pend or target in rej:
+                auth[target] = {"since": int(now)}
+                pend.pop(target, None)
+                rej.pop(target, None)
+                st.update({"authorized": auth, "pending": pend, "rejected": rej})
+                save_state(st)
+                ok = self._notify_user(target, "已通过审核，可以使用了。\n点下方「%s」查看最近 5 封邮件，「%s」选择邮箱；新邮件会自动推送给你。"
+                                       % (BUTTON_TEXT, SWITCH_TEXT), keyboard=True)
+                self._answer(cqid, "已同意")
+                self._edit_owner_msg(msg, "✅ 已同意：" + base + ("" if ok else "\n⚠️ 通知对方失败（对方可能还没打开和机器人的对话）"))
+                log("已同意 1 个使用申请，当前授权用户 %d 人" % len(auth))
+            else:
+                self._answer(cqid, "这个申请已失效，请让对方重新发消息申请。")
+                self._edit_owner_msg(msg, "⚠️ 申请已失效：" + base)
+        elif act == "rj":
+            if target in auth:
+                self._answer(cqid, "该用户已经是授权用户，要移除请用 /users。")
+            elif target in pend or target in rej:
+                pend.pop(target, None)
+                rej[target] = now
+                st.update({"pending": pend, "rejected": rej})
+                save_state(st)
+                self._notify_user(target, "申请未通过。")
+                self._answer(cqid, "已拒绝")
+                self._edit_owner_msg(msg, "❌ 已拒绝：" + base,
+                                     [[{"text": "✅ 改为同意", "callback_data": "ap:" + target}]])
+                log("已拒绝 1 个使用申请")
+            else:
+                self._answer(cqid, "这个申请已失效。")
+                self._edit_owner_msg(msg, "⚠️ 申请已失效：" + base)
+        elif act == "kk":
+            if target in auth:
+                auth.pop(target, None)
+                usel.pop(target, None)
+                rej[target] = now  # 同样进入 24 小时冷却，避免被踢后立刻刷申请
+                st.update({"authorized": auth, "user_selected": usel, "rejected": rej})
+                save_state(st)
+                self._notify_user(target, "你的使用权限已被移除。", remove_keyboard=True)
+                self._answer(cqid, "已踢除")
+                self._edit_owner_msg(msg, "🚫 已踢除：" + base)
+                log("已踢除 1 个用户，当前授权用户 %d 人" % len(auth))
+            else:
+                self._answer(cqid, "该用户已不在授权列表中。")
+                self._edit_owner_msg(msg, "🚫 已踢除：" + base)
+        else:
+            self._answer(cqid, "无效操作。")
+
+    def handle_message(self, upd):
+        msg = upd.get("message") if isinstance(upd, dict) else None
+        if not isinstance(msg, dict):
+            return
+        chat = msg.get("chat") or {}
+        frm = msg.get("from") or {}
+        cid = chat.get("id")
+        # 只处理私聊；群组、频道一律忽略
+        if chat.get("type") != "private" or not isinstance(cid, int) or frm.get("id") != cid or frm.get("is_bot"):
+            return
+        uid = str(cid)
+        if uid == owner_id():
+            role = "owner"
+        elif uid in authorized_ids(load_state()):
+            role = "user"
+        else:
+            self.request_access(uid, frm)
+            return
+        kind = classify_command(msg.get("text"))
+        if kind is None:
+            return
+        if time.time() - float(msg.get("date", 0) or 0) > STALE_SECONDS:
+            return
+        if kind == "users":
+            if role == "owner":
+                self.show_users()
+            else:
+                tg_send_text_kb(self.tg, uid, "此命令仅管理员可用。")
+        elif kind == "start":
+            self.show_keyboard(uid)
+        elif kind == "switch":
+            self.show_switch(uid)
+        else:
+            self.reply_recent5(uid)
+
     def handle_callback(self, cq):
         data = str(cq.get("data") or "")
+        frm = cq.get("from") or {}
         msg = cq.get("message") or {}
         chat = msg.get("chat") or {}
-        if str(chat.get("id")) != str(self.chat_id):
+        fid = frm.get("id")
+        cqid = cq.get("id")
+        # 只处理私聊里的按键；群组一律忽略
+        if chat.get("type") != "private" or not isinstance(fid, int) or chat.get("id") != fid or frm.get("is_bot"):
+            return
+        uid = str(fid)
+        if uid == owner_id():
+            role = "owner"
+        elif uid in authorized_ids(load_state()):
+            role = "user"
+        else:
+            self._answer(cqid)
+            self.request_access(uid, frm)
+            return
+        if data[:3] in ("ap:", "rj:", "kk:"):
+            if role != "owner":
+                self._answer(cqid, "只有管理员可以操作。")
+                return
+            self.admin_action(cq, data)
             return
         text = None
         if data.startswith("mb:"):
@@ -692,18 +1066,20 @@ class Bot:
             for e, _c in ACCOUNTS:
                 if account_key(e) == key:
                     st = load_state() or {}
-                    st["selected"] = key
+                    if role == "owner":
+                        st["selected"] = key
+                    else:
+                        us = st.get("user_selected") if isinstance(st.get("user_selected"), dict) else {}
+                        us[uid] = key
+                        st["user_selected"] = us
                     save_state(st)
                     text = "✅ 已切换到：%s" % e
                     break
             if text is None:
                 text = "⚠️ 该邮箱已不在列表中，请重新点「%s」。" % SWITCH_TEXT
-        try:
-            self.tg.call("answerCallbackQuery", {"callback_query_id": cq.get("id"), "text": (text or "")[:190]})
-        except fr.TGError:
-            pass
+        self._answer(cqid, text)
         if text:
-            tg_send_text_kb(self.tg, self.chat_id, text)
+            tg_send_text_kb(self.tg, uid, text)
             self.replies += 1
 
 
@@ -750,24 +1126,16 @@ def handle_updates(bot, state, updates):
                 state.update(disk)  # 保留回调里保存的选择等最新内容
             state["tg_offset"] = uid + 1
             save_state(state)
-        cq = u.get("callback_query") if isinstance(u, dict) else None
-        if isinstance(cq, dict):
-            bot.handle_callback(cq)
-            continue
-        msg = authorized(u, bot.chat_id)
-        if msg is None:
-            continue
-        kind = classify_command(msg.get("text"))
-        if kind is None:
-            continue
-        if time.time() - float(msg.get("date", 0) or 0) > STALE_SECONDS:
-            continue
-        if kind == "start":
-            bot.show_keyboard()
-        elif kind == "switch":
-            bot.show_switch()
-        else:
-            bot.reply_recent5()
+        try:
+            cq = u.get("callback_query") if isinstance(u, dict) else None
+            if isinstance(cq, dict):
+                bot.handle_callback(cq)
+            else:
+                bot.handle_message(u)
+        except SystemExit:
+            raise
+        except Exception as e:
+            log("错误：处理一条 Telegram 消息时出错（%s）" % type(e).__name__)
 
 
 def check_mail_once(state, tg, chat_id, first_check):
@@ -922,7 +1290,7 @@ def main_loop():
     deadline = start + run_seconds
 
     state = load_state()
-    tg = tg_client()
+    tg = GuardTG(tg_client())
     bot = Bot(tg, chat_id)
     rc = 0
     checks = 0
@@ -1747,6 +2115,12 @@ def keep_latest_selected(state):
     disk = load_state()
     if isinstance(disk, dict) and "selected" in disk:
         state["selected"] = disk["selected"]
+    if isinstance(disk, dict):  # v13：授权名单 / 申请 / 各人选择的邮箱以磁盘上最新的为准
+        for k in USER_STATE_KEYS:
+            if k in disk:
+                state[k] = disk[k]
+            else:
+                state.pop(k, None)
     return state
 
 
@@ -1905,6 +2279,9 @@ def check_account_once(state, tg, chat_id, first_check, account, had_accounts):
 def check_all_accounts(state, tg, chat_id, first_check):
     """依次检查所有邮箱。返回 (state, 错误码或 None)。一个邮箱失败不影响其他邮箱。"""
     state = prepare_accounts_state(load_state() or state)
+    ids = recipient_ids(state)
+    if len(ids) > 1:  # v13：新邮件同时推送给管理员和所有已授权用户
+        tg = FanoutTG(tg, ids)
     had_accounts = any(isinstance(v, dict) and "uidvalidity" in v for v in state["accounts"].values())
     rc = None
     for n, account in enumerate(ACCOUNTS, 1):
@@ -1916,6 +2293,8 @@ def check_all_accounts(state, tg, chat_id, first_check):
         if code and not rc:
             rc = code
         state = prepare_accounts_state(load_state() or state)
+    if isinstance(tg, FanoutTG) and tg.failed:
+        log("提示：有 %d 次发送给其他授权用户失败（不影响管理员和其他人）" % tg.failed)
     return state, rc
 
 
