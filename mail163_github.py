@@ -338,12 +338,39 @@ def with_keyboard(data):
     return data
 
 
+def u16len(t):
+    return len(t.encode("utf-16-le")) // 2
+
+
+def bold_payer_entities(text):
+    """找出付款方行里的实名，返回 bold 实体（UTF-16 偏移，相对于这段 text）。"""
+    name = PAYER.get("name") or ""
+    if not name or not text:
+        return []
+    marker = "🚫注意⚠️ 付款方实名是："
+    ents = []
+    pos = 0
+    while True:
+        i = text.find(marker, pos)
+        if i < 0:
+            break
+        start = i + len(marker)
+        if text.startswith(name, start):
+            ents.append({"type": "bold", "offset": u16len(text[:start]), "length": u16len(name)})
+        pos = start
+    return ents
+
+
 def tg_send_text_kb(tg, chat_id, text):
     """发送文字（自动拆分），每条都带上按钮键盘。返回是否全部成功。"""
     ok = True
     for part in fr.split_text(text, fr.TG_MSG_LIMIT):
         try:
-            tg.call("sendMessage", with_keyboard({"chat_id": chat_id, "text": part}))
+            data = with_keyboard({"chat_id": chat_id, "text": part})
+            ents = bold_payer_entities(part)
+            if ents:
+                data["entities"] = json.dumps(ents, ensure_ascii=False)
+            tg.call("sendMessage", data)
         except fr.TGError:
             ok = False
             break
@@ -411,7 +438,7 @@ def send_attachments(tg, chat_id, idx, msg, payer_res=None):
         if len(payload) > DOC_LIMIT:
             extra_line = ""
             if payer_res and is_pdf(fn, payload):
-                extra_line = "".join("\n🔔" + ln for _k, st, ln in payer_res if st == "相符")
+                extra_line = ("\n" + payer_match_line()) if any(st == "相符" for _k, st, _l in payer_res) else ""
             tg_send_text_kb(tg, chat_id, "📎 第 %d 封的附件：%s（%s）超过 Telegram 机器人 50 MB 的上传限制，未发送。"
                             % (idx, fn, _human_size(len(payload))) + extra_line)
             continue
@@ -423,9 +450,13 @@ def send_attachments(tg, chat_id, idx, msg, payer_res=None):
             k = sum(1 for f2, p2 in extract_attachments(msg)[:extract_attachments(msg).index((fn, payload)) + 1] if is_pdf(f2, p2))
             for kk, st, ln in payer_res:
                 if kk == k and st == "相符":
-                    caption += "\n🔔" + ln
+                    caption += "\n" + payer_match_line()
         try:
-            tg.call("sendDocument", with_keyboard({"chat_id": chat_id, "caption": caption}),
+            ddata = with_keyboard({"chat_id": chat_id, "caption": caption})
+            dents = bold_payer_entities(caption)
+            if dents:
+                ddata["caption_entities"] = json.dumps(dents, ensure_ascii=False)
+            tg.call("sendDocument", ddata,
                     files={"document": (fn, io.BytesIO(payload))}, timeout=180)
             sent += 1
         except fr.TGError:
@@ -446,51 +477,55 @@ def send_recent_mail(tg, chat_id, idx, raw, img_dir, tess, lang, uid=None):
     except Exception as e:
         verdict, vdetail = "未验证", "说明：验证过程出错：" + type(e).__name__
     reason = fr.short_reason(verdict, vdetail)
-    text = ("📧 第 %d 封\n寄件人：%s\n主题：%s\n时间（北京）：%s\n验证：%s %s%s"
-            % (idx, frm, subj, date, fr.VERDICT_EMOJI.get(verdict, ""), verdict,
-               ("（%s）" % reason) if reason else ""))
-    payer_res = payer_results_for_mail(msg, tess, lang)
-    matched = [(k, ln) for k, st, ln in payer_res if st == "相符"]
-    payer_lines = [("🔔" + ln) if len(payer_res) == 1 else "🔔 PDF 附件 %d：%s" % (k, ln) for k, ln in matched]
-    if payer_lines:
-        text += "\n" + "\n".join(payer_lines)
+    dt_bj = mail_datetime_bj(msg.get("Date"), INTERNALDATES.get(uid))
+    sender_name = sender_display_name(msg.get("From"))
+    lines = []
     if CURRENT.get("label"):
-        text = "📮 邮箱：%s\n" % CURRENT["label"] + text
-    # 邮件正文截图：作为这封邮件的第一条消息发送
-    shots, truncated, inline_parts = [], False, []
+        lines.append("📮 " + CURRENT["label"])
+    lines.append("👤 " + sender_name)
+    lines.append("📝 " + subj)
+    lines.append("🕐 " + (dt_bj.strftime("%m-%d %H:%M") if dt_bj else (date or "")) + "（北京）")
+    if verdict == "官方":
+        lines.append("✅ 官方邮件")
+    elif verdict == "可疑":
+        lines.append("⚠️ 可疑邮件" + ("：" + reason if reason else ""))
+    else:
+        lines.append("❔ 未验证" + ("：" + reason if reason else ""))
+    text = "\n".join(lines)
+    payer_res = payer_results_for_mail(msg, tess, lang)
+    matched = [k for k, st, ln in payer_res if st == "相符"]
+    if matched:
+        pl = payer_match_line()
+        if len(payer_res) > 1:
+            pl += "（PDF 附件 %s）" % "、".join(str(k) for k in matched)
+        text += "\n" + pl
+    # 163 收件箱列表样式的一行图片：作为这封邮件的第一条消息发送
+    row_path = None
     try:
-        shots, truncated, inline_parts = render_mail_screenshot(msg, img_dir, idx)
+        row_path = render_inbox_row(idx, sender_name, subj, dt_bj, verdict, os.path.join(img_dir, "mail_%d_row.png" % idx))
     except Exception:
-        shots, truncated, inline_parts = [], False, []
-    shot_ok = False
-    if shots:
-        short = "📧 第 %d 封 · 邮件截图" % idx
-        if CURRENT.get("label"):
-            short = "📮 邮箱：%s\n" % CURRENT["label"] + short
-        for n, shot in enumerate(shots, 1):
-            if n == 1:
-                caption = text if len(text) <= fr.TG_CAPTION_LIMIT else short
-            else:
-                caption = "📧 第 %d 封 · 邮件截图（续 %d）" % (idx, n)
-                if CURRENT.get("label"):
-                    caption = "📮 邮箱：%s\n" % CURRENT["label"] + caption
-            if truncated and n == len(shots):
-                caption = (caption + "\n（邮件较长，截图只显示前面部分）")[:fr.TG_CAPTION_LIMIT]
-            try:
-                with open(shot, "rb") as f:
-                    tg.call("sendPhoto", with_keyboard({"chat_id": chat_id, "caption": caption}),
-                            files={"photo": (os.path.basename(shot), f)}, timeout=120)
-                if n == 1:
-                    shot_ok = True
-                    first_caption = caption
-            except fr.TGError:
-                pass
-        if shot_ok and first_caption is not text and not tg_send_text_kb(tg, chat_id, text):
+        row_path = None
+    row_ok = False
+    if row_path:
+        try:
+            with open(row_path, "rb") as f:
+                pdata = with_keyboard({"chat_id": chat_id,
+                                       "caption": text if len(text) <= fr.TG_CAPTION_LIMIT else ""})
+                pents = bold_payer_entities(pdata["caption"])
+                if pents:
+                    pdata["caption_entities"] = json.dumps(pents, ensure_ascii=False)
+                tg.call("sendPhoto", pdata,
+                        files={"photo": (os.path.basename(row_path), f)}, timeout=120)
+            row_ok = True
+        except fr.TGError:
+            row_ok = False
+        if row_ok and len(text) > fr.TG_CAPTION_LIMIT and not tg_send_text_kb(tg, chat_id, text):
             return False, 0, verdict
-    if not shot_ok:
-        inline_parts = []  # 截图失败时，内嵌图片照常单独发送
+    if not row_ok:
         if not tg_send_text_kb(tg, chat_id, text):
             return False, 0, verdict
+    # 不再发送正文截图，正文中的内嵌图片照常单独发送
+    inline_parts = []
     inline_ids = set(id(p) for p in inline_parts)
     photos = 0
     for j, (path, ctype, fn, size, part) in enumerate(extract_images(msg, idx, img_dir), 1):
@@ -627,8 +662,7 @@ class Bot:
                 att_total += count_attachments(raw)
                 counts[v] = counts.get(v, 0) + 1
             tg_send_text_kb(self.tg, self.chat_id,
-                            "📊 最近 %d 封（📮 %s，最新在前）：✅ 官方 %d，⚠️ 可疑 %d，❔ 未验证 %d；图片 %d 张，已发送 %d 张；附件 %d 个%s。"
-                            % (shown, addr, counts["官方"], counts["可疑"], counts["未验证"], img_total, photos, att_total, payer_summary_text()))
+                            summary_text("📊 最近5封汇总", addr, counts, img_total, att_total))
             self.replies += 1
         except Exception as e:
             log("错误：回复最近邮件时出错（%s）" % type(e).__name__)
@@ -1682,7 +1716,11 @@ def account_key(addr):
 
 
 def prepare_accounts_state(state):
-    """把旧版单邮箱进度迁移到对应邮箱；返回 state（dict）。"""
+    """把旧版单邮箱进度迁移到对应邮箱；返回 state（dict）。
+    以磁盘上最新保存的状态为准，避免内存中的旧状态覆盖「切换邮箱」保存的选择。"""
+    disk = load_state()
+    if isinstance(disk, dict):
+        state = disk
     st = dict(state) if state else {}
     accts = st.get("accounts")
     if not isinstance(accts, dict):
@@ -1715,6 +1753,14 @@ def selected_account(state):
     return ACCOUNTS[0]
 
 
+def keep_latest_selected(state):
+    """保存前读取磁盘上最新的 selected，防止检查邮件期间用户切换的邮箱被覆盖。"""
+    disk = load_state()
+    if isinstance(disk, dict) and "selected" in disk:
+        state["selected"] = disk["selected"]
+    return state
+
+
 def handle_account_login_failure(state, key, addr, category):
     log("错误：第 %d 个邮箱 %s" % ([account_key(e) for e, _c in ACCOUNTS].index(key) + 1, category))
     accts = state.setdefault("accounts", {})
@@ -1737,7 +1783,7 @@ def handle_account_login_failure(state, key, addr, category):
             log("错误提醒发送失败（Telegram）")
     else:
         log("错误提醒在 6 小时内已发送过，本次不再发送")
-    save_state(state)
+    save_state(keep_latest_selected(state))
 
 
 def check_account_once(state, tg, chat_id, first_check, account, had_accounts):
@@ -1830,15 +1876,13 @@ def check_account_once(state, tg, chat_id, first_check, account, had_accounts):
             counts = {"官方": 0, "可疑": 0, "未验证": 0}
             for v in verdicts_sent:
                 counts[v] = counts.get(v, 0) + 1
-            tg_send_text_kb(tg, chat_id, "📊 汇总（📮 %s）：共 %d 封新邮件；✅ 官方 %d，⚠️ 可疑 %d，❔ 未验证 %d；图片 %d 张，已发送 %d 张；附件 %d 个%s。"
-                            % (addr, ok_count, counts.get("官方", 0), counts.get("可疑", 0), counts.get("未验证", 0),
-                               img_total_sent, photos, att_total_sent, payer_summary_text()))
+            tg_send_text_kb(tg, chat_id, summary_text("📊 新邮件汇总", addr, counts, img_total_sent, att_total_sent))
         new_ast = dict(ast) if isinstance(ast, dict) else {}
         new_ast["last_uid"] = progress
         new_ast["sent"] = sorted(sent_prev | sent_now)[-KEEP_SENT:]
         new_ast["uidvalidity"] = uv
         accts[key] = new_ast
-        save_state(state)
+        save_state(keep_latest_selected(state))
 
         if mode == "新邮箱":
             log("新加入的邮箱：已记录当前进度，不发送旧邮件。")
@@ -1864,7 +1908,7 @@ def check_account_once(state, tg, chat_id, first_check, account, had_accounts):
 
 def check_all_accounts(state, tg, chat_id, first_check):
     """依次检查所有邮箱。返回 (state, 错误码或 None)。一个邮箱失败不影响其他邮箱。"""
-    state = prepare_accounts_state(state if state is not None else load_state())
+    state = prepare_accounts_state(load_state() or state)
     had_accounts = any(isinstance(v, dict) and "uidvalidity" in v for v in state["accounts"].values())
     rc = None
     for n, account in enumerate(ACCOUNTS, 1):
@@ -1894,6 +1938,162 @@ def _install_multi_scrub(values):
                 return text
             return scrubbed
         setattr(fr, fname, make(orig))
+
+
+
+# ---------------- v8：163 收件箱列表样式的一行图片 + 文字格式 ----------------
+
+def sender_display_name(raw):
+    """寄件人显示名（没有显示名时用邮箱地址）。"""
+    try:
+        pairs = getaddresses_safe(raw)
+        if pairs:
+            name, addr = pairs[0]
+            name = (fr.dec(name) or "").strip().strip('"').strip()
+            return name or addr or "(未知)"
+    except Exception:
+        pass
+    return (fr.dec(raw) or "(未知)").replace("\n", " ").strip()
+
+
+def getaddresses_safe(raw):
+    from email.utils import getaddresses
+    return getaddresses([raw or ""])
+
+
+def mail_datetime_bj(raw, fallback=None):
+    d = None
+    if raw:
+        try:
+            d = parsedate_to_datetime(raw)
+        except Exception:
+            d = None
+    if d is None and fallback is not None:
+        d = fallback
+    if d is None:
+        return None
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=fr.BEIJING)
+    return d.astimezone(fr.BEIJING)
+
+
+def inbox_time_text(dt_bj):
+    if dt_bj is None:
+        return ""
+    today = datetime.now(fr.BEIJING).date()
+    if dt_bj.date() == today:
+        return dt_bj.strftime("%H:%M")
+    return dt_bj.strftime("%m-%d %H:%M")
+
+
+def payer_match_line():
+    return "🚫注意⚠️ 付款方实名是：%s" % PAYER["name"]
+
+
+def summary_text(title, addr, counts, img_total, att_total):
+    out = [title]
+    if addr:
+        out.append("📮 " + addr)
+    for key, emo in (("官方", "✅"), ("可疑", "⚠️"), ("未验证", "❔")):
+        n = counts.get(key, 0)
+        if n > 0:
+            out.append("%s %s %d 封" % (emo, key, n))
+    if img_total > 0:
+        out.append("🖼 图片 %d 张" % img_total)
+    if att_total > 0:
+        out.append("📎 附件 %d 个" % att_total)
+    n = PAYER_COUNTS.get("相符", 0) if payer_enabled() else 0
+    if n > 0:
+        out.append("🚫 付款方实名相符 %d 封" % n)
+    return "\n".join(out)
+
+
+ROW_COLORS = {
+    "官方": (34, 170, 90),
+    "可疑": (245, 140, 20),
+    "未验证": (170, 176, 186),
+}
+
+
+def _ellipsize(draw, text, font, max_w):
+    if draw.textlength(text, font=font) <= max_w:
+        return text
+    while text and draw.textlength(text + "…", font=font) > max_w:
+        text = text[:-1]
+    return text + "…"
+
+
+def render_inbox_row(idx, sender, subj, dt_bj, verdict, out_path):
+    """画出 163 收件箱列表中的一行（未点开的样子）。失败返回 None（退回纯文字）。"""
+    try:
+        from PIL import Image, ImageDraw
+    except Exception:
+        if not _HEADER_WARNED["done"]:
+            log("提示：未安装 Pillow，列表行图片改为纯文字发送")
+            _HEADER_WARNED["done"] = True
+        return None
+    reg = find_cjk_font(False)
+    if not reg:
+        if not _HEADER_WARNED["done"]:
+            log("提示：没有找到中文字体，列表行图片改为纯文字发送")
+            _HEADER_WARNED["done"] = True
+        return None
+    try:
+        S = 2
+        W, H = 1000 * S, 64 * S
+        img = Image.new("RGB", (W, H), (255, 255, 255))
+        d = ImageDraw.Draw(img)
+        cy = H // 2
+        grey = (190, 194, 200)
+        dark = (51, 51, 51)
+        mid = (102, 102, 102)
+        # 复选框
+        bs = 16 * S
+        bx = 22 * S
+        d.rounded_rectangle((bx, cy - bs // 2, bx + bs, cy + bs // 2), radius=2 * S, outline=(200, 200, 200), width=S)
+        # 圆形验证图标
+        r = 11 * S
+        cx = 72 * S
+        col = ROW_COLORS.get(verdict, ROW_COLORS["未验证"])
+        d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=col)
+        lw = max(2, int(2.2 * S))
+        if verdict == "官方":
+            d.line([(cx - 5 * S, cy + 0.5 * S), (cx - 1.5 * S, cy + 4 * S), (cx + 5.5 * S, cy - 4 * S)], fill=(255, 255, 255), width=lw, joint="curve")
+        elif verdict == "可疑":
+            f = _load_font(find_cjk_font(True) or reg, 16 * S)
+            d.text((cx, cy - 1 * S), "!", font=f, fill=(255, 255, 255), anchor="mm")
+        else:
+            f = _load_font(find_cjk_font(True) or reg, 15 * S)
+            d.text((cx, cy - 1 * S), "?", font=f, fill=(255, 255, 255), anchor="mm")
+        # 发件人
+        f_sender = _load_font(reg, 15 * S)
+        f_subj = _load_font(reg, 15 * S)
+        f_time = _load_font(reg, 14 * S)
+        sx = 98 * S
+        sender_w = 170 * S
+        d.text((sx, cy), _ellipsize(d, sender or "(未知)", f_sender, sender_w), font=f_sender, fill=dark, anchor="lm")
+        # 旗帜轮廓
+        fx = sx + sender_w + 22 * S
+        fw, fh = 13 * S, 16 * S
+        top = cy - fh // 2
+        d.line([(fx, top), (fx, top + fh)], fill=grey, width=S)
+        d.line([(fx, top), (fx + fw, top), (fx + fw - 4 * S, top + 4 * S), (fx + fw, top + 8 * S), (fx, top + 8 * S)], fill=grey, width=S, joint="curve")
+        # 时间（右侧）
+        ttxt = inbox_time_text(dt_bj)
+        tw = d.textlength(ttxt, font=f_time) if ttxt else 0
+        right = W - 24 * S
+        if ttxt:
+            d.text((right, cy), ttxt, font=f_time, fill=(153, 153, 153), anchor="rm")
+        # 主题
+        subx = fx + fw + 18 * S
+        avail = right - tw - 30 * S - subx
+        d.text((subx, cy), _ellipsize(d, subj or "(无主题)", f_subj, avail), font=f_subj, fill=mid, anchor="lm")
+        # 底部浅灰分隔线
+        d.line([(0, H - S), (W, H - S)], fill=(238, 238, 238), width=S)
+        img.save(out_path, "PNG")
+        return out_path
+    except Exception:
+        return None
 
 
 if __name__ == "__main__":
