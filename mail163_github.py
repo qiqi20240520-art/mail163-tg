@@ -492,15 +492,14 @@ def send_recent_mail(tg, chat_id, idx, raw, img_dir, tess, lang, uid=None):
     lines = []
     if CURRENT.get("label"):
         lines.append("📮 " + CURRENT["label"])
-    lines.append("👤 " + sender_name)
-    lines.append("📝 " + subj)
-    lines.append("🕐 " + (dt_bj.strftime("%m-%d %H:%M") if dt_bj else (date or "")) + "（北京）")
-    if verdict == "官方":
-        lines.append("✅ 官方邮件")
-    elif verdict == "可疑":
-        lines.append("⚠️ 可疑邮件" + ("：" + reason if reason else ""))
-    else:
-        lines.append("❔ 未验证" + ("：" + reason if reason else ""))
+    lines.append("寄件人：" + sender_with_address(msg.get("From")))
+    lines.append("主题：" + subj)
+    lines.append("时间：" + (dt_bj.strftime("%m-%d %H:%M") if dt_bj else (date or "")))
+    vword = verdict if verdict in ("官方", "可疑") else "未验证"
+    vline = "验证：%s %s" % (fr.VERDICT_EMOJI.get(verdict, "❔"), vword)
+    if reason:
+        vline += "（%s）" % reason
+    lines.append(vline)
     text = "\n".join(lines)
     payer_res = payer_results_for_mail(msg, tess, lang)
     matched = [k for k, st, ln in payer_res if st == "相符"]
@@ -1891,7 +1890,7 @@ def check_account_once(state, tg, chat_id, first_check, account, had_accounts):
             progress = first_failed - 1
             if mode == "首次运行":
                 progress = max_uid
-        if ok_count:
+        if ok_count >= 2:  # 只推送 1 封时不发汇总
             counts = {"官方": 0, "可疑": 0, "未验证": 0}
             for v in verdicts_sent:
                 counts[v] = counts.get(v, 0) + 1
@@ -1976,6 +1975,28 @@ def sender_display_name(raw):
     return (fr.dec(raw) or "(未知)").replace("\n", " ").strip()
 
 
+def sender_with_address(raw):
+    """寄件人：显示名 + 空格 + <地址>；没有显示名只写 <地址>；没有地址只写显示名。"""
+    try:
+        pairs = getaddresses_safe(raw)
+        if pairs:
+            name, addr = pairs[0]
+            name = (fr.dec(name) or "").replace("\n", " ").strip().strip('"').strip()
+            addr = (addr or "").strip()
+            # 显示名本身是编码形式且无法解码时，退回地址
+            if name and addr and name.lower() == addr.lower():
+                name = ""
+            if name and addr:
+                return "%s <%s>" % (name, addr)
+            if addr:
+                return "<%s>" % addr
+            if name:
+                return name
+    except Exception:
+        pass
+    return (fr.dec(raw) or "(未知)").replace("\n", " ").strip()
+
+
 def getaddresses_safe(raw):
     from email.utils import getaddresses
     return getaddresses([raw or ""])
@@ -2012,8 +2033,6 @@ def payer_match_line():
 
 def summary_text(title, addr, counts, img_total, att_total):
     out = [title]
-    if addr:
-        out.append("📮 " + addr)
     for key, emo in (("官方", "✅"), ("可疑", "⚠️"), ("未验证", "❔")):
         n = counts.get(key, 0)
         if n > 0:
