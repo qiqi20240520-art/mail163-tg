@@ -222,8 +222,22 @@ class _DNSProblem(Exception):
     pass
 
 
-def _dns_lookup(name, timeout=5):
-    """查询 DKIM 公钥 TXT 记录。找不到记录返回 b''；DNS/网络故障抛出 _DNSProblem。"""
+def _dns_name(name):
+    """dkimpy 传入的查询名是 bytes（可能带结尾的点），dnspython 需要 str。"""
+    if isinstance(name, (bytes, bytearray)):
+        name = bytes(name).decode("ascii", "replace")
+    return str(name).strip()
+
+
+def _txt_strings(rdata):
+    parts = getattr(rdata, "strings", None)
+    if parts:
+        return b"".join(p if isinstance(p, bytes) else str(p).encode() for p in parts)
+    return rdata.to_text().replace('" "', "").strip('"').encode()
+
+
+def _dns_lookup_system(name, timeout):
+    """用系统 DNS 查询。返回 bytes（可能为空，表示没有记录）。"""
     import dns.resolver
     import dns.exception
     try:
@@ -232,13 +246,69 @@ def _dns_lookup(name, timeout=5):
         return b""
     except (dns.resolver.NoNameservers, dns.exception.Timeout) as e:
         raise _DNSProblem(f"DNS 查询失败（{type(e).__name__}）")
-    except Exception as e:
-        raise _DNSProblem(f"DNS 查询出错（{type(e).__name__}）")
     out = b""
     for r in ans:
-        parts = getattr(r, "strings", None)
-        out += b"".join(parts) if parts else r.to_text().strip('"').encode()
+        out += _txt_strings(r)
     return out
+
+
+def _dns_lookup_doh(name, timeout):
+    """系统 DNS 查不到时的备用：通过 HTTPS 查询公共 DNS（Google，失败再试 Cloudflare）。"""
+    import json
+    import urllib.request
+    import urllib.parse
+    q = urllib.parse.quote(name.rstrip("."))
+    last = None
+    for url, accept in (("https://dns.google/resolve?name=%s&type=TXT", "application/dns-json"),
+                        ("https://cloudflare-dns.com/dns-query?name=%s&type=TXT", "application/dns-json")):
+        try:
+            req = urllib.request.Request(url % q, headers={"accept": accept})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                j = json.loads(resp.read().decode("utf-8"))
+        except Exception as e:
+            last = e
+            continue
+        status = j.get("Status")
+        if status == 3:  # NXDOMAIN
+            return b""
+        if status != 0:
+            last = RuntimeError("DNS status %s" % status)
+            continue
+        out = b""
+        for a in j.get("Answer", []) or []:
+            if a.get("type") != 16:
+                continue
+            data = a.get("data", "")
+            chunks = re.findall(r'"((?:[^"\\]|\\.)*)"', data)
+            if chunks:
+                out += b"".join(c.encode("utf-8") for c in chunks)
+            else:
+                out += data.encode("utf-8")
+        return out
+    raise _DNSProblem("备用 DNS 查询失败（%s）" % type(last).__name__)
+
+
+def _dns_lookup(name, timeout=5):
+    """查询 DKIM 公钥 TXT 记录。找不到记录返回 b''；DNS/网络故障抛出 _DNSProblem。"""
+    name = _dns_name(name)
+    sys_problem = None
+    try:
+        got = _dns_lookup_system(name, timeout)
+        if got:
+            return got
+    except _DNSProblem as e:
+        sys_problem = str(e)
+    except Exception as e:
+        sys_problem = "DNS 查询出错（%s）" % type(e).__name__
+    # 系统 DNS 没有返回记录或出错：再用 HTTPS 公共 DNS 确认一次
+    try:
+        return _dns_lookup_doh(name, max(timeout, 8))
+    except _DNSProblem as e:
+        if sys_problem:
+            raise _DNSProblem(sys_problem + "；" + str(e))
+        return b""
+    except Exception as e:
+        raise _DNSProblem((sys_problem + "；" if sys_problem else "") + "备用 DNS 查询出错（%s）" % type(e).__name__)
 
 
 def check_dkim(raw, from_domain, dnsfunc=None):
@@ -346,7 +416,12 @@ def judge_sender(msg, raw, dnsfunc=None):
     b_ok = dk["status"] == "pass"
     if a_ok and b_ok:
         verdict, why = "官方", ""
-    elif dk["status"] == "error" and (a_ok or claims):
+    elif claims and not a_ok:
+        verdict = "可疑"
+        why = f"发件域名 {domain or '(无)'} 不是支付宝官方域名（疑似仿冒）"
+        if dk["status"] == "none":
+            why += "；DKIM 签名缺失"
+    elif dk["status"] == "error" and a_ok:
         verdict, why = "未验证", "DKIM 无法检查：" + dk["detail"]
     elif claims or a_ok:
         verdict = "可疑"
