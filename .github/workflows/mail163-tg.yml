@@ -21,13 +21,15 @@ concurrency:
 jobs:
   check-mail:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
     env:
       MAIL163_EMAIL: ${{ secrets.MAIL163_EMAIL }}
       MAIL163_AUTHCODE: ${{ secrets.MAIL163_AUTHCODE }}
       TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
       TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+      PAYER_NAME: ${{ secrets.PAYER_NAME }}
       POLL_LOOKBACK: ${{ vars.POLL_LOOKBACK }}
+      RUN_SECONDS: ${{ vars.RUN_SECONDS }}
       GITHUB_TOKEN: ${{ github.token }}
     steps:
       - name: 下载代码
@@ -35,7 +37,7 @@ jobs:
 
       - name: 遮蔽敏感信息
         run: |
-          for v in "$MAIL163_EMAIL" "$MAIL163_AUTHCODE" "$TG_BOT_TOKEN" "$TG_CHAT_ID"; do
+          for v in "$MAIL163_EMAIL" "$MAIL163_AUTHCODE" "$TG_BOT_TOKEN" "$TG_CHAT_ID" "$PAYER_NAME"; do
             if [ -n "$v" ]; then echo "::add-mask::$v"; fi
           done
 
@@ -48,7 +50,7 @@ jobs:
         run: |
           python -m pip install --quiet --disable-pip-version-check -r requirements.txt
           sudo apt-get update -qq
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tesseract-ocr tesseract-ocr-chi-sim > /dev/null
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tesseract-ocr tesseract-ocr-chi-sim fonts-wqy-zenhei poppler-utils > /dev/null
 
       - name: 恢复上次进度
         uses: actions/cache/restore@v4
