@@ -36,7 +36,7 @@ def mask_secrets():
     """在 GitHub Actions 日志中再次遮蔽敏感值（纵深防御）。"""
     if not os.environ.get("GITHUB_ACTIONS"):
         return
-    for k in ("MAIL163_EMAIL", "MAIL163_AUTHCODE", "TG_BOT_TOKEN", "TG_CHAT_ID"):
+    for k in ("MAIL163_EMAIL", "MAIL163_AUTHCODE", "TG_BOT_TOKEN", "TG_CHAT_ID", "PAYER_NAME"):
         v = os.environ.get(k, "").strip()
         if v:
             print("::add-mask::" + v.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
@@ -390,20 +390,29 @@ def _human_size(n):
     return "%d B" % n
 
 
-def send_attachments(tg, chat_id, idx, msg):
+def send_attachments(tg, chat_id, idx, msg, payer_res=None):
     """把非图片附件作为文件发送。返回成功发送的附件数。"""
     import io
     sent = 0
     for fn, payload in extract_attachments(msg):
         if len(payload) > DOC_LIMIT:
+            extra_line = ""
+            if payer_res and is_pdf(fn, payload):
+                extra_line = "".join("\n" + ln for _k, _st, ln in payer_res)
             tg_send_text_kb(tg, chat_id, "📎 第 %d 封的附件：%s（%s）超过 Telegram 机器人 50 MB 的上传限制，未发送。"
-                            % (idx, fn, _human_size(len(payload))))
+                            % (idx, fn, _human_size(len(payload))) + extra_line)
             continue
         if not payload:
             tg_send_text_kb(tg, chat_id, "📎 第 %d 封的附件：%s 内容为空，未发送。" % (idx, fn))
             continue
+        caption = "📎 第 %d 封的附件" % idx
+        if payer_res and is_pdf(fn, payload):
+            k = sum(1 for f2, p2 in extract_attachments(msg)[:extract_attachments(msg).index((fn, payload)) + 1] if is_pdf(f2, p2))
+            for kk, _st, ln in payer_res:
+                if kk == k:
+                    caption += "\n" + ln
         try:
-            tg.call("sendDocument", with_keyboard({"chat_id": chat_id, "caption": "📎 第 %d 封的附件" % idx}),
+            tg.call("sendDocument", with_keyboard({"chat_id": chat_id, "caption": caption}),
                     files={"document": (fn, io.BytesIO(payload))}, timeout=180)
             sent += 1
         except fr.TGError:
@@ -427,11 +436,15 @@ def send_recent_mail(tg, chat_id, idx, raw, img_dir, tess, lang, uid=None):
     text = ("📧 第 %d 封\n寄件人：%s\n主题：%s\n时间（北京）：%s\n验证：%s %s%s"
             % (idx, frm, subj, date, fr.VERDICT_EMOJI.get(verdict, ""), verdict,
                ("（%s）" % reason) if reason else ""))
+    payer_res = payer_results_for_mail(msg, tess, lang)
+    payer_lines = [ln if len(payer_res) == 1 else "PDF 附件 %d：%s" % (k, ln) for k, _st, ln in payer_res]
+    if payer_lines:
+        text += "\n" + "\n".join(payer_lines)
     # 标题栏截图：作为这封邮件的第一条消息发送
     card = None
     try:
         card = render_header_card(idx, frm, subj, date, verdict, reason,
-                                  os.path.join(img_dir, "header_%d.png" % idx))
+                                  os.path.join(img_dir, "header_%d.png" % idx), payer_lines)
     except Exception:
         card = None
     if card:
@@ -474,7 +487,7 @@ def send_recent_mail(tg, chat_id, idx, raw, img_dir, tess, lang, uid=None):
             pass
         if extra:
             tg_send_text_kb(tg, chat_id, extra)
-    send_attachments(tg, chat_id, idx, msg)
+    send_attachments(tg, chat_id, idx, msg, payer_res)
     return True, photos, verdict
 
 
@@ -559,6 +572,8 @@ class Bot:
             img_total = 0
             att_total = 0
             shown = 0
+            for _k in PAYER_COUNTS:
+                PAYER_COUNTS[_k] = 0
             for i, uid in enumerate(uids, 1):
                 raw = fetch_body(M, uid)
                 if not raw:
@@ -572,8 +587,8 @@ class Bot:
                 att_total += count_attachments(raw)
                 counts[v] = counts.get(v, 0) + 1
             tg_send_text_kb(self.tg, self.chat_id,
-                            "📊 最近 %d 封（最新在前）：✅ 官方 %d，⚠️ 可疑 %d，❔ 未验证 %d；图片 %d 张，已发送 %d 张；附件 %d 个。"
-                            % (shown, counts["官方"], counts["可疑"], counts["未验证"], img_total, photos, att_total))
+                            "📊 最近 %d 封（最新在前）：✅ 官方 %d，⚠️ 可疑 %d，❔ 未验证 %d；图片 %d 张，已发送 %d 张；附件 %d 个%s。"
+                            % (shown, counts["官方"], counts["可疑"], counts["未验证"], img_total, photos, att_total, payer_summary_text()))
             self.replies += 1
         except Exception as e:
             log("错误：回复最近邮件时出错（%s）" % type(e).__name__)
@@ -693,6 +708,8 @@ def check_mail_once(state, tg, chat_id, first_check):
         verdicts_sent = []
         img_total_sent = 0
         att_total_sent = 0
+        for _k in PAYER_COUNTS:
+            PAYER_COUNTS[_k] = 0
         for i, uid in enumerate(sorted(to_send), 1):
             raw = fetch_body(M, uid)
             if not raw:
@@ -720,9 +737,9 @@ def check_mail_once(state, tg, chat_id, first_check):
             counts = {"官方": 0, "可疑": 0, "未验证": 0}
             for v in verdicts_sent:
                 counts[v] = counts.get(v, 0) + 1
-            tg_send_text_kb(tg, chat_id, "📊 汇总：共 %d 封新邮件；✅ 官方 %d，⚠️ 可疑 %d，❔ 未验证 %d；图片 %d 张，已发送 %d 张；附件 %d 个。"
+            tg_send_text_kb(tg, chat_id, "📊 汇总：共 %d 封新邮件；✅ 官方 %d，⚠️ 可疑 %d，❔ 未验证 %d；图片 %d 张，已发送 %d 张；附件 %d 个%s。"
                             % (ok_count, counts.get("官方", 0), counts.get("可疑", 0), counts.get("未验证", 0),
-                               img_total_sent, photos, att_total_sent))
+                               img_total_sent, photos, att_total_sent, payer_summary_text()))
         new_state["last_uid"] = progress
         new_state["sent"] = sorted(sent_prev | sent_now)[-KEEP_SENT:]
         new_state["uidvalidity"] = uv
@@ -762,6 +779,9 @@ def main_loop():
         log("错误：缺少必需的 Secrets：" + "、".join(missing))
         return 1
     fr._SECRET = SECRETS["MAIL163_AUTHCODE"]
+    PAYER["name"] = os.environ.get("PAYER_NAME", "").strip()
+    for k in PAYER_COUNTS:
+        PAYER_COUNTS[k] = 0
     chat_id = SECRETS["TG_CHAT_ID"]
     if not re.fullmatch(r"-?\d+", chat_id):
         log("错误：TG_CHAT_ID 格式不正确（应为数字）")
@@ -926,7 +946,7 @@ VERDICT_STYLE = {
 }
 
 
-def render_header_card(idx, frm, subj, date, verdict, reason, out_path):
+def render_header_card(idx, frm, subj, date, verdict, reason, out_path, payer_lines=None):
     """生成标题栏截图 PNG。成功返回路径，失败返回 None（调用方退回纯文字）。"""
     try:
         from PIL import Image, ImageDraw
@@ -966,12 +986,17 @@ def render_header_card(idx, frm, subj, date, verdict, reason, out_path):
         row_gap = 16 * S
         style = VERDICT_STYLE.get(verdict, VERDICT_STYLE["未验证"])
         reason_lines = _wrap(probe, reason, f_small, W - pad * 2 - 20 * S, 3) if reason else []
+        payer_draw = []
+        for pl in (payer_lines or []):
+            # 字体可能没有 emoji 字形，图片里去掉 emoji，用颜色区分结果
+            pl = pl.replace("✅", "").replace("❌", "").replace("❔", "").strip()
+            payer_draw += _wrap(probe, pl, f_label, W - pad * 2 - 16 * S, 2)
 
         header_h = 76 * S
         rows_h = sum(len(w) * line_h + row_gap for w in wrapped)
         badge_h = 76 * S
         reason_h = (len(reason_lines) * 30 * S + 10 * S) if reason_lines else 0
-        H = header_h + 22 * S + rows_h + 8 * S + badge_h + reason_h + 26 * S
+        H = header_h + 22 * S + rows_h + 8 * S + badge_h + reason_h + 26 * S + len(payer_draw) * 34 * S + (8 * S if payer_draw else 0)
 
         img = Image.new("RGB", (W, H), (236, 240, 245))
         d = ImageDraw.Draw(img)
@@ -1029,6 +1054,12 @@ def render_header_card(idx, frm, subj, date, verdict, reason, out_path):
             for ln in reason_lines:
                 d.text((pad + 8 * S, y), ln, font=f_small, fill=(90, 96, 106))
                 y += 30 * S
+        if payer_draw:
+            y += 8 * S
+            for ln in payer_draw:
+                col = (22, 130, 70) if "相符）" in ln else ((200, 40, 40) if "不是指定实名" in ln else (100, 106, 116))
+                d.text((pad + 8 * S, y), ln, font=f_label, fill=col)
+                y += 34 * S
         img.save(out_path, "PNG", optimize=True)
         return out_path
     except Exception as e:
@@ -1036,6 +1067,223 @@ def render_header_card(idx, frm, subj, date, verdict, reason, out_path):
             log("提示：生成标题栏截图失败（%s），改为纯文字发送" % type(e).__name__)
             _HEADER_WARNED["done"] = True
         return None
+
+
+
+# ---------------- v5：PDF 付款方实名核对 ----------------
+
+PAYER = {"name": ""}
+PAYER_COUNTS = {"相符": 0, "不符": 0, "未读取": 0}
+
+
+def payer_enabled():
+    return bool(PAYER["name"])
+
+
+def _norm_name(s):
+    import unicodedata
+    s = unicodedata.normalize("NFKC", s or "")
+    return re.sub(r"\s+", "", s)
+
+
+def _clean_text(t):
+    import unicodedata
+    t = unicodedata.normalize("NFKC", t or "")
+    t = t.replace("\u3000", " ")
+    return t
+
+
+def _run(cmd, timeout=60):
+    import subprocess
+    try:
+        p = subprocess.run(cmd, capture_output=True, timeout=timeout)
+        return p.returncode, p.stdout, p.stderr
+    except Exception as e:
+        return -1, b"", type(e).__name__.encode()
+
+
+def _ocr_psm(tess, path, lang):
+    import subprocess
+    try:
+        p = subprocess.run([tess, path, "-", "-l", lang, "--psm", "6"], capture_output=True, timeout=120)
+        return p.stdout.decode("utf-8", "replace")
+    except Exception:
+        return ""
+
+
+def pdf_texts(path, tess, lang):
+    """返回 (文本列表, 错误原因或 None)。文本列表按优先级：pdftotext -layout、pdftotext 原始、OCR。"""
+    texts = []
+    rc, out, err = _run(["pdftotext", "-layout", path, "-"])
+    if rc != 0 and (b"password" in err.lower() or b"encrypted" in err.lower()):
+        return [], "PDF 已加密"
+    if rc != 0 and b"pdftotext" not in err and rc == -1:
+        pass
+    if rc != 0 and not shutil.which("pdftotext"):
+        return [], "未安装 pdftotext"
+    if rc == 0:
+        texts.append(out.decode("utf-8", "replace"))
+    rc2, out2, _ = _run(["pdftotext", path, "-"])
+    if rc2 == 0:
+        texts.append(out2.decode("utf-8", "replace"))
+    if any(len(re.sub(r"\s+", "", t)) >= 20 for t in texts):
+        return texts, None
+    # 没有文字：可能是扫描件，渲染前两页后 OCR
+    if not tess:
+        return texts, "PDF 没有文字且无法识别（未安装 OCR）"
+    import tempfile
+    d = tempfile.mkdtemp(prefix="pdfocr_")
+    try:
+        rc3, _, err3 = _run(["pdftoppm", "-r", "200", "-png", "-f", "1", "-l", "2", path, os.path.join(d, "p")], timeout=120)
+        if rc3 != 0:
+            return texts, "PDF 无法读取"
+        ocr_all = []
+        for fn in sorted(os.listdir(d)):
+            if fn.endswith(".png"):
+                t = _ocr_psm(tess, os.path.join(d, fn), "chi_sim" if "chi_sim" in (lang or "") else lang)
+                if t and not t.startswith("[识别失败"):
+                    ocr_all.append(t)
+        if ocr_all:
+            texts.append("\n".join(ocr_all))
+            return texts, None
+        return texts, "PDF 没有可识别的文字"
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+_NAME_RE = re.compile(r"账\s*户\s*名\s*[:：]?\s*(.*)")
+
+
+def parse_payer_name(text):
+    """从回单文字中取付款方账户名。返回 (名字或 None, 原因或 None)。"""
+    t = _clean_text(text)
+    lines = [l for l in t.splitlines()]
+    joined = "\n".join(lines)
+    compact = re.sub(r"\s+", "", joined)
+    # OCR 可能把“付款方”认错一两个字：有“回单”且有“账户名”也视为回单
+    if "付款方" not in compact and not ("回单" in compact and "账户名" in compact):
+        return None, "不是可识别的转账电子回单"
+    # 收款方位置
+    recv_pos = None
+    m = re.search(r"收\s*款\s*方", joined)
+    if not m:
+        # OCR 认错“收款方”时，用第二个“账户名”的位置作为收款方区域的开始
+        occ = [x.start() for x in re.finditer(r"账\s*户\s*名", joined)]
+        if len(occ) >= 2:
+            class _M:
+                def __init__(self, p): self.p = p
+                def start(self): return self.p
+            m = _M(occ[1])
+    if m:
+        recv_pos = m.start()
+    # 找出所有 账户名
+    found = []
+    offset = 0
+    for i, line in enumerate(lines):
+        for mm in re.finditer(r"账\s*户\s*名", line):
+            rest = line[mm.end():]
+            rest = re.sub(r"^\s*[:：]?\s*", "", rest)
+            # 名字截止到 2 个以上空格（layout 模式下旁边的列）或行尾
+            name = re.split(r"\s{2,}", rest.strip())[0].strip() if rest.strip() else ""
+            if not name:
+                # 名字可能在下一行
+                for j in range(i + 1, min(i + 3, len(lines))):
+                    cand = lines[j].strip()
+                    if cand and "账" not in cand and "付" not in cand and "收" not in cand:
+                        name = re.split(r"\s{2,}", cand)[0].strip()
+                        break
+            found.append((offset + mm.start(), name))
+        offset += len(line) + 1
+    if not found:
+        return None, "未找到账户名"
+    before = [f for f in found if recv_pos is None or f[0] < recv_pos]
+    if not before:
+        return None, "付款方区域没有账户名"
+    # 第一个出现在收款方之前的账户名即付款方账户名（即使“付款方”标签在其后的行）
+    name = before[0][1]
+    if not name:
+        return None, "账户名为空"
+    # 去掉可能粘连的后续字段
+    name = re.split(r"账\s*号|账户类型|开户机构", name)[0].strip()
+    if not _norm_name(name):
+        return None, "账户名为空"
+    return name, None
+
+
+def check_pdf_payer(payload, tess, lang):
+    """返回 (状态, 说明行)。状态：相符 / 不符 / 未读取。"""
+    import tempfile
+    fd, path = tempfile.mkstemp(suffix=".pdf", prefix="payer_")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
+        texts, err = pdf_texts(path, tess, lang)
+    finally:
+        try:
+            os.remove(path)
+        except Exception:
+            pass
+    if err:
+        return "未读取", "❔ 未能读取付款方（%s）" % err
+    reason = None
+    names = []
+    for t in texts:
+        name, why = parse_payer_name(t)
+        if name:
+            names.append(name)
+        elif reason is None:
+            reason = why
+    if not names:
+        return "未读取", "❔ 未能读取付款方（%s）" % (reason or "未找到付款方账户名")
+    expected = _norm_name(PAYER["name"])
+    # 任一提取方式读到的名字相符即相符（layout 与原始模式结果应一致）
+    for n in names:
+        nn = _norm_name(n)
+        if nn == expected:
+            return "相符", "✅ 付款方实名：%s（相符）" % nn
+    n = names[0]
+    nn = _norm_name(n)
+    if any(ch in nn for ch in "*＊×#"):
+        return "未读取", "❔ 未能读取付款方（账户名被部分隐藏：%s）" % nn
+    if len(set(_norm_name(x) for x in names)) > 1:
+        return "未读取", "❔ 未能读取付款方（不同方式读到的名字不一致）"
+    if not re.search(r"[\u4e00-\u9fffA-Za-z]", nn) or (re.search(r"[\u4e00-\u9fff]", expected) and not re.search(r"[\u4e00-\u9fff]", nn)):
+        return "未读取", "❔ 未能读取付款方（识别结果不像姓名）"
+    return "不符", "❌ 付款方不是指定实名：%s" % nn
+
+
+def is_pdf(fn, payload):
+    return payload[:5] == b"%PDF-" or (fn or "").lower().endswith(".pdf")
+
+
+def payer_results_for_mail(msg, tess, lang):
+    """返回 [(附件序号, 状态, 说明行)]，仅 PDF 附件。未设置 PAYER_NAME 时返回空。"""
+    if not payer_enabled():
+        return []
+    res = []
+    k = 0
+    for fn, payload in extract_attachments(msg):
+        if not is_pdf(fn, payload):
+            continue
+        k += 1
+        if not payload:
+            st, line = "未读取", "❔ 未能读取付款方（附件为空）"
+        elif len(payload) > DOC_LIMIT:
+            st, line = "未读取", "❔ 未能读取付款方（PDF 过大）"
+        else:
+            try:
+                st, line = check_pdf_payer(payload, tess, lang)
+            except Exception as e:
+                st, line = "未读取", "❔ 未能读取付款方（检查出错：%s）" % type(e).__name__
+        PAYER_COUNTS[st] = PAYER_COUNTS.get(st, 0) + 1
+        res.append((k, st, line))
+    return res
+
+
+def payer_summary_text():
+    if not payer_enabled():
+        return ""
+    return "；付款方相符 %d / 不符 %d / 未读取 %d" % (PAYER_COUNTS["相符"], PAYER_COUNTS["不符"], PAYER_COUNTS["未读取"])
 
 
 if __name__ == "__main__":
