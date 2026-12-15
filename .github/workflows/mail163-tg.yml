@@ -28,6 +28,7 @@ jobs:
       TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
       TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
       PAYER_NAME: ${{ secrets.PAYER_NAME }}
+      MAIL_ACCOUNTS: ${{ secrets.MAIL_ACCOUNTS }}
       POLL_LOOKBACK: ${{ vars.POLL_LOOKBACK }}
       RUN_SECONDS: ${{ vars.RUN_SECONDS }}
       GITHUB_TOKEN: ${{ github.token }}
@@ -37,7 +38,7 @@ jobs:
 
       - name: 遮蔽敏感信息
         run: |
-          for v in "$MAIL163_EMAIL" "$MAIL163_AUTHCODE" "$TG_BOT_TOKEN" "$TG_CHAT_ID" "$PAYER_NAME"; do
+          for v in "$MAIL163_EMAIL" "$MAIL163_AUTHCODE" "$TG_BOT_TOKEN" "$TG_CHAT_ID" "$PAYER_NAME" "$MAIL_ACCOUNTS"; do
             if [ -n "$v" ]; then echo "::add-mask::$v"; fi
           done
 
