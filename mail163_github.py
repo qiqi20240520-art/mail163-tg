@@ -194,14 +194,17 @@ def fetch_meta(M, uid):
 
 
 INTERNALDATES = {}
+SEEN = {}  # uid -> 是否已读（有 \Seen 标记）
 
 
 def fetch_body(M, uid):
-    """只读读取邮件原文（BODY.PEEK[]），同时记录 INTERNALDATE 供 Date 头缺失时使用。"""
-    typ, data = M.uid("FETCH", str(uid), "(INTERNALDATE BODY.PEEK[])")
+    """只读读取邮件原文（BODY.PEEK[]），同时记录 INTERNALDATE 和 FLAGS（是否已读）。"""
+    typ, data = M.uid("FETCH", str(uid), "(FLAGS INTERNALDATE BODY.PEEK[])")
     raw = b""
+    flags_blob = b""
     for p in data:
         if isinstance(p, tuple):
+            flags_blob += b" " + (p[0] or b"")
             m = re.search(rb'INTERNALDATE "([^"]+)"', p[0] or b"")
             if m:
                 try:
@@ -210,6 +213,13 @@ def fetch_body(M, uid):
                     pass
             if isinstance(p[1], bytes) and len(p[1]) > len(raw):
                 raw = p[1]
+        elif isinstance(p, bytes):
+            flags_blob += b" " + p
+    fm = re.search(rb"FLAGS \(([^)]*)\)", flags_blob)
+    if fm:
+        SEEN[int(uid)] = b"\\seen" in fm.group(1).lower()
+    else:
+        SEEN.pop(int(uid), None)
     return raw
 
 
@@ -502,7 +512,8 @@ def send_recent_mail(tg, chat_id, idx, raw, img_dir, tess, lang, uid=None):
     # 163 收件箱列表样式的一行图片：作为这封邮件的第一条消息发送
     row_path = None
     try:
-        row_path = render_inbox_row(idx, sender_name, subj, dt_bj, verdict, os.path.join(img_dir, "mail_%d_row.png" % idx))
+        row_path = render_inbox_row(idx, sender_name, subj, dt_bj, verdict, os.path.join(img_dir, "mail_%d_row.png" % idx),
+                                        unread=(SEEN.get(uid) is False))
     except Exception:
         row_path = None
     row_ok = False
@@ -620,6 +631,8 @@ class Bot:
         account = selected_account(prepare_accounts_state(load_state()))
         addr = account[0]
         CURRENT["label"] = addr
+        SEEN.clear()
+        INTERNALDATES.clear()
         M, err = connect_and_login(account)
         if err:
             CURRENT["label"] = None
@@ -1796,12 +1809,18 @@ def check_account_once(state, tg, chat_id, first_check, account, had_accounts):
         handle_account_login_failure(state, key, addr, err)
         return 2
     CURRENT["label"], CURRENT["key"] = addr, key
+    SEEN.clear()
+    INTERNALDATES.clear()
     img_dir = tempfile.mkdtemp(prefix="mail163_")
     try:
         typ, _ = M.select("INBOX", readonly=True)
         if typ != "OK":
             log("错误：无法打开收件箱")
             return 4
+        try:
+            probe_headers_once(M, state, key, ACCOUNTS.index(account) + 1)
+        except Exception:
+            pass
         uv = uidvalidity(M)
         all_uids = uid_search_all(M)
         max_uid = all_uids[-1] if all_uids else 0
@@ -1877,7 +1896,8 @@ def check_account_once(state, tg, chat_id, first_check, account, had_accounts):
             for v in verdicts_sent:
                 counts[v] = counts.get(v, 0) + 1
             tg_send_text_kb(tg, chat_id, summary_text("📊 新邮件汇总", addr, counts, img_total_sent, att_total_sent))
-        new_ast = dict(ast) if isinstance(ast, dict) else {}
+        cur_ast = accts.get(key)  # 可能已被标头探测写入标记
+        new_ast = dict(cur_ast) if isinstance(cur_ast, dict) else (dict(ast) if isinstance(ast, dict) else {})
         new_ast["last_uid"] = progress
         new_ast["sent"] = sorted(sent_prev | sent_now)[-KEEP_SENT:]
         new_ast["uidvalidity"] = uv
@@ -2023,7 +2043,7 @@ def _ellipsize(draw, text, font, max_w):
     return text + "…"
 
 
-def render_inbox_row(idx, sender, subj, dt_bj, verdict, out_path):
+def render_inbox_row(idx, sender, subj, dt_bj, verdict, out_path, unread=False):
     """画出 163 收件箱列表中的一行（未点开的样子）。失败返回 None（退回纯文字）。"""
     try:
         from PIL import Image, ImageDraw
@@ -2051,27 +2071,16 @@ def render_inbox_row(idx, sender, subj, dt_bj, verdict, out_path):
         bs = 16 * S
         bx = 22 * S
         d.rounded_rectangle((bx, cy - bs // 2, bx + bs, cy + bs // 2), radius=2 * S, outline=(200, 200, 200), width=S)
-        # 圆形验证图标
-        r = 11 * S
-        cx = 72 * S
-        col = ROW_COLORS.get(verdict, ROW_COLORS["未验证"])
-        d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=col)
-        lw = max(2, int(2.2 * S))
-        if verdict == "官方":
-            d.line([(cx - 5 * S, cy + 0.5 * S), (cx - 1.5 * S, cy + 4 * S), (cx + 5.5 * S, cy - 4 * S)], fill=(255, 255, 255), width=lw, joint="curve")
-        elif verdict == "可疑":
-            f = _load_font(find_cjk_font(True) or reg, 16 * S)
-            d.text((cx, cy - 1 * S), "!", font=f, fill=(255, 255, 255), anchor="mm")
-        else:
-            f = _load_font(find_cjk_font(True) or reg, 15 * S)
-            d.text((cx, cy - 1 * S), "?", font=f, fill=(255, 255, 255), anchor="mm")
+        # 图标列留空（保持原来的间距；不自行添加 163 的 ¥/盾牌图标）
         # 发件人
         f_sender = _load_font(reg, 15 * S)
         f_subj = _load_font(reg, 15 * S)
         f_time = _load_font(reg, 14 * S)
         sx = 98 * S
         sender_w = 170 * S
-        d.text((sx, cy), _ellipsize(d, sender or "(未知)", f_sender, sender_w), font=f_sender, fill=dark, anchor="lm")
+        sw = S if unread else 0  # 未读：发件人和主题加粗（描边模拟粗体）
+        d.text((sx, cy), _ellipsize(d, sender or "(未知)", f_sender, sender_w), font=f_sender, fill=dark, anchor="lm",
+               stroke_width=sw, stroke_fill=dark)
         # 旗帜轮廓
         fx = sx + sender_w + 22 * S
         fw, fh = 13 * S, 16 * S
@@ -2087,13 +2096,97 @@ def render_inbox_row(idx, sender, subj, dt_bj, verdict, out_path):
         # 主题
         subx = fx + fw + 18 * S
         avail = right - tw - 30 * S - subx
-        d.text((subx, cy), _ellipsize(d, subj or "(无主题)", f_subj, avail), font=f_subj, fill=mid, anchor="lm")
+        subj_col = dark if unread else mid
+        d.text((subx, cy), _ellipsize(d, subj or "(无主题)", f_subj, avail), font=f_subj, fill=subj_col, anchor="lm",
+               stroke_width=sw, stroke_fill=subj_col)
         # 底部浅灰分隔线
         d.line([(0, H - S), (W, H - S)], fill=(238, 238, 238), width=S)
         img.save(out_path, "PNG")
         return out_path
     except Exception:
         return None
+
+
+
+# ---------------- v10：标头字段名探测（只输出字段名和 FLAGS，不输出任何值） ----------------
+
+def _annotation_escape(t):
+    return t.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def _from_is_alipay(msg):
+    try:
+        from email.utils import getaddresses
+        for _n, addr in getaddresses([str(msg.get("From") or "")]):
+            dom = addr.rsplit("@", 1)[-1].strip().lower().rstrip(".") if "@" in addr else ""
+            if dom == "alipay.com" or dom.endswith(".alipay.com"):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def probe_headers_once(M, state, key, acct_no):
+    """每个邮箱只做一次：对收件箱最新最多 8 封，输出标头字段名（去重、按出现顺序）和 IMAP FLAGS。"""
+    accts = state.setdefault("accounts", {})
+    ast = accts.get(key)
+    if isinstance(ast, dict) and ast.get("header_probe_done"):
+        return
+    try:
+        uids = uid_search_all(M)[-8:][::-1]  # 最新在前
+        lines = []
+        for i, uid in enumerate(uids, 1):
+            typ, data = M.uid("FETCH", str(uid), "(FLAGS BODY.PEEK[HEADER])")
+            hdr = b""
+            blob = b""
+            for p in data or []:
+                if isinstance(p, tuple):
+                    blob += b" " + (p[0] or b"")
+                    if isinstance(p[1], bytes) and len(p[1]) > len(hdr):
+                        hdr = p[1]
+                elif isinstance(p, bytes):
+                    blob += b" " + p
+            fm = re.search(rb"FLAGS \(([^)]*)\)", blob)
+            flags = fm.group(1).decode("ascii", "replace").split() if fm else []
+            flags = [f for f in flags if re.fullmatch(r"[\\$A-Za-z0-9_.\-]{1,40}", f)]
+            names = []
+            for line in hdr.replace(b"\r\n", b"\n").split(b"\n"):
+                if not line or line[:1] in (b" ", b"\t"):
+                    continue
+                if b":" not in line:
+                    continue
+                nm = line.split(b":", 1)[0].decode("ascii", "replace").strip()
+                if not re.fullmatch(r"[!-9;-~]{1,60}", nm):
+                    nm = "?"
+                if nm not in names:
+                    names.append(nm)
+            try:
+                ali = _from_is_alipay(email.message_from_bytes(hdr))
+            except Exception:
+                ali = False
+            lines.append("#%d alipay=%s flags=[%s] headers: %s" % (i, "yes" if ali else "no", " ".join(flags), ", ".join(names)))
+        # 每条注释保持简短：按长度分组
+        chunks, cur = [], ""
+        for ln in lines:
+            if cur and len(cur) + len(ln) + 3 > 700:
+                chunks.append(cur)
+                cur = ln
+            else:
+                cur = (cur + " | " + ln) if cur else ln
+        if cur:
+            chunks.append(cur)
+        if not chunks:
+            chunks = ["收件箱为空"]
+        for n, c in enumerate(chunks, 1):
+            print("::notice title=163标头::" + _annotation_escape("邮箱%d (%d/%d) %s" % (acct_no, n, len(chunks), c)), flush=True)
+        ast = accts.get(key)
+        if not isinstance(ast, dict):
+            ast = {}
+            accts[key] = ast
+        ast["header_probe_done"] = True
+        save_state(keep_latest_selected(state))
+    except Exception as e:
+        log("提示：标头字段名探测未完成（%s）" % type(e).__name__)
 
 
 if __name__ == "__main__":
