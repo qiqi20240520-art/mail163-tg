@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """163 邮箱读取工具（只读）
-列出最近 N 封邮件的寄件人、主题、时间（东京时间），并把图片附件/内嵌图片保存到脚本旁边的「邮件图片」文件夹，
+列出最近 N 封邮件的寄件人、主题、时间（北京时间），并把图片附件/内嵌图片保存到脚本旁边的「邮件图片」文件夹，
 如已安装 Tesseract 则识别图片文字（中文优先）。
 只读：SELECT readonly + BODY.PEEK[]，不修改、不删除、不标记已读。
 授权码来源：环境变量 IMAP163_AUTHCODE；没有时在窗口里粘贴输入。授权码不保存到任何文件，也不会显示。"""
@@ -131,14 +131,27 @@ def fmt_from(raw):
     return ", ".join(out) or dec(raw)
 
 
-def fmt_date(raw):
-    try:
-        d = parsedate_to_datetime(raw)
-        if d.tzinfo is None:
-            d = d.replace(tzinfo=TOKYO)
-        return d.astimezone(TOKYO).strftime("%Y-%m-%d %H:%M:%S")
-    except Exception:
+try:
+    BEIJING = ZoneInfo("Asia/Shanghai")
+except Exception:  # 缺少时区数据时用固定 UTC+8（北京没有夏令时）
+    BEIJING = timezone(timedelta(hours=8))
+
+
+def fmt_date(raw, fallback=None):
+    """邮件自身的时间（Date 头；缺失或无法解析时用 fallback，例如 INTERNALDATE），转换为北京时间。"""
+    d = None
+    if raw:
+        try:
+            d = parsedate_to_datetime(raw)
+        except Exception:
+            d = None
+    if d is None and fallback is not None:
+        d = fallback
+    if d is None:
         return raw or ""
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=BEIJING)
+    return d.astimezone(BEIJING).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def find_tesseract():
@@ -461,7 +474,7 @@ def pad(s, w):
 
 
 def print_table(rows):
-    heads = ["序号", "寄件人", "主题", "时间（东京时间）", "验证"]
+    heads = ["序号", "寄件人", "主题", "时间（北京时间）", "验证"]
     cols = list(zip(*([heads] + rows))) if rows else [[h] for h in heads]
     ws = [max(width(x) for x in col) for col in cols]
     line = "+" + "+".join("-" * (w + 2) for w in ws) + "+"
@@ -818,7 +831,7 @@ def send_results_to_tg(cfg, config_path, rows, verdicts, details, ocr_texts, img
             verdict = row[4]
             counts[verdict] = counts.get(verdict, 0) + 1
             reason = short_reason(verdict, vmap.get(idx, ("", ""))[1])
-            text = ("📧 第 %d 封\n寄件人：%s\n主题：%s\n时间（东京）：%s\n验证：%s %s%s"
+            text = ("📧 第 %d 封\n寄件人：%s\n主题：%s\n时间（北京）：%s\n验证：%s %s%s"
                     % (idx, row[1], row[2], row[3], VERDICT_EMOJI.get(verdict, ""), verdict,
                        ("（%s）" % reason) if reason else ""))
             send_text(text)
