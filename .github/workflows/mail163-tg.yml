@@ -14,7 +14,7 @@ on:
 
 permissions:
   contents: read
-  actions: read
+  actions: write
 
 concurrency:
   group: mail163-tg
@@ -64,6 +64,7 @@ jobs:
             mail163-state-
 
       - name: 检查新邮件并发送到 Telegram
+        id: check
         env:
           FIRST_RUN_SEND_LATEST: ${{ github.event.inputs.send_latest || 'false' }}
         run: python mail163_github.py
@@ -74,3 +75,15 @@ jobs:
         with:
           path: .state
           key: mail163-state-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: 接力启动下一次运行
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHECK_RESULT: ${{ steps.check.outcome }}
+        run: |
+          if [ "$CHECK_RESULT" != "success" ]; then
+            echo "本次检查未成功，等 1 分钟后再接力，避免出错时反复快速重跑"
+            sleep 60
+          fi
+          gh workflow run mail163-tg.yml --repo "$GITHUB_REPOSITORY" --ref main
