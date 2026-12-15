@@ -449,13 +449,13 @@ def send_attachments(tg, chat_id, idx, msg, payer_res=None):
             extra_line = ""
             if payer_res and is_pdf(fn, payload):
                 extra_line = ("\n" + payer_match_line()) if any(st == "相符" for _k, st, _l in payer_res) else ""
-            tg_send_text_kb(tg, chat_id, "📎 第 %d 封的附件：%s（%s）超过 Telegram 机器人 50 MB 的上传限制，未发送。"
-                            % (idx, fn, _human_size(len(payload))) + extra_line)
+            tg_send_text_kb(tg, chat_id, "📎 附件：%s（%s）超过 Telegram 机器人 50 MB 的上传限制，未发送。"
+                            % (fn, _human_size(len(payload))) + extra_line)
             continue
         if not payload:
-            tg_send_text_kb(tg, chat_id, "📎 第 %d 封的附件：%s 内容为空，未发送。" % (idx, fn))
+            tg_send_text_kb(tg, chat_id, "📎 附件：%s 内容为空，未发送。" % fn)
             continue
-        caption = "📎 第 %d 封的附件" % idx
+        caption = "📎 附件"
         if payer_res and is_pdf(fn, payload):
             k = sum(1 for f2, p2 in extract_attachments(msg)[:extract_attachments(msg).index((fn, payload)) + 1] if is_pdf(f2, p2))
             for kk, st, ln in payer_res:
@@ -470,7 +470,7 @@ def send_attachments(tg, chat_id, idx, msg, payer_res=None):
                     files={"document": (fn, io.BytesIO(payload))}, timeout=180)
             sent += 1
         except fr.TGError:
-            tg_send_text_kb(tg, chat_id, "📎 第 %d 封的附件发送失败。" % idx)
+            tg_send_text_kb(tg, chat_id, "📎 附件发送失败。")
     return sent
 
 
@@ -508,32 +508,9 @@ def send_recent_mail(tg, chat_id, idx, raw, img_dir, tess, lang, uid=None):
         if len(payer_res) > 1:
             pl += "（PDF 附件 %s）" % "、".join(str(k) for k in matched)
         text += "\n" + pl
-    # 163 收件箱列表样式的一行图片：作为这封邮件的第一条消息发送
-    row_path = None
-    try:
-        row_path = render_inbox_row(idx, sender_name, subj, dt_bj, verdict, os.path.join(img_dir, "mail_%d_row.png" % idx),
-                                        unread=(SEEN.get(uid) is False))
-    except Exception:
-        row_path = None
-    row_ok = False
-    if row_path:
-        try:
-            with open(row_path, "rb") as f:
-                pdata = with_keyboard({"chat_id": chat_id,
-                                       "caption": text if len(text) <= fr.TG_CAPTION_LIMIT else ""})
-                pents = bold_payer_entities(pdata["caption"])
-                if pents:
-                    pdata["caption_entities"] = json.dumps(pents, ensure_ascii=False)
-                tg.call("sendPhoto", pdata,
-                        files={"photo": (os.path.basename(row_path), f)}, timeout=120)
-            row_ok = True
-        except fr.TGError:
-            row_ok = False
-        if row_ok and len(text) > fr.TG_CAPTION_LIMIT and not tg_send_text_kb(tg, chat_id, text):
-            return False, 0, verdict
-    if not row_ok:
-        if not tg_send_text_kb(tg, chat_id, text):
-            return False, 0, verdict
+    # v12：不再发送列表行图片，邮件文字作为普通文字消息发送（保留原文字格式、加粗和拆分）
+    if not tg_send_text_kb(tg, chat_id, text):
+        return False, 0, verdict
     # 不再发送正文截图，正文中的内嵌图片照常单独发送
     inline_parts = []
     inline_ids = set(id(p) for p in inline_parts)
