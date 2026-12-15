@@ -181,9 +181,24 @@ def fetch_meta(M, uid):
     return dt
 
 
+INTERNALDATES = {}
+
+
 def fetch_body(M, uid):
-    typ, data = M.uid("FETCH", str(uid), "(BODY.PEEK[])")
-    return next((p[1] for p in data if isinstance(p, tuple)), b"")
+    """只读读取邮件原文（BODY.PEEK[]），同时记录 INTERNALDATE 供 Date 头缺失时使用。"""
+    typ, data = M.uid("FETCH", str(uid), "(INTERNALDATE BODY.PEEK[])")
+    raw = b""
+    for p in data:
+        if isinstance(p, tuple):
+            m = re.search(rb'INTERNALDATE "([^"]+)"', p[0] or b"")
+            if m:
+                try:
+                    INTERNALDATES[int(uid)] = datetime.strptime(m.group(1).decode(), "%d-%b-%Y %H:%M:%S %z")
+                except Exception:
+                    pass
+            if isinstance(p[1], bytes) and len(p[1]) > len(raw):
+                raw = p[1]
+    return raw
 
 
 def extract_images(msg, idx, img_dir):
@@ -221,18 +236,18 @@ def count_images(raw):
     return n
 
 
-def send_one_mail(tg, chat_id, idx, raw, img_dir, tess, lang):
+def send_one_mail(tg, chat_id, idx, raw, img_dir, tess, lang, uid=None):
     """按 v7 的格式发送一封邮件及其图片。返回 (是否成功发送了邮件正文, 发出的图片数, 验证结果)。"""
     msg = email.message_from_bytes(raw)
     frm = fr.fmt_from(msg.get("From")).replace("\n", " ")
     subj = (fr.dec(msg.get("Subject")) or "(无主题)").replace("\n", " ").replace("\r", " ")
-    date = fr.fmt_date(msg.get("Date"))
+    date = fr.fmt_date(msg.get("Date"), INTERNALDATES.get(uid))
     try:
         verdict, vdetail = fr.judge_sender(msg, raw)
     except Exception as e:
         verdict, vdetail = "未验证", "说明：验证过程出错：" + type(e).__name__
     reason = fr.short_reason(verdict, vdetail)
-    text = ("📧 第 %d 封\n寄件人：%s\n主题：%s\n时间（东京）：%s\n验证：%s %s%s"
+    text = ("📧 第 %d 封\n寄件人：%s\n主题：%s\n时间（北京）：%s\n验证：%s %s%s"
             % (idx, frm, subj, date, fr.VERDICT_EMOJI.get(verdict, ""), verdict,
                ("（%s）" % reason) if reason else ""))
     if not tg_send_text(tg, chat_id, text):
@@ -322,21 +337,120 @@ def tg_send_text_kb(tg, chat_id, text):
     return ok
 
 
-def send_recent_mail(tg, chat_id, idx, raw, img_dir, tess, lang):
+DOC_LIMIT = 50 * 1024 * 1024
+
+
+def _is_image_part(part, fn):
+    return part.get_content_type().startswith("image/") or bool(fn and re.search(r"\.(png|jpe?g|gif|bmp|webp|tiff?)$", fn, re.I))
+
+
+def extract_attachments(msg):
+    """非图片附件：(文件名, 字节)。只取字节，不打开、不执行。"""
+    out = []
+    for part in msg.walk():
+        if part.is_multipart():
+            continue
+        fn = fr.dec(part.get_filename())
+        disp = (part.get_content_disposition() or "").lower()
+        ctype = part.get_content_type()
+        if _is_image_part(part, fn):
+            continue  # 图片已作为照片发送
+        if ctype in ("text/plain", "text/html") and disp != "attachment" and not fn:
+            continue  # 正文
+        if not (disp == "attachment" or fn or ctype == "message/rfc822"):
+            continue
+        payload = part.get_payload(decode=True)
+        if ctype == "message/rfc822" and payload is None:
+            sub = part.get_payload()
+            try:
+                payload = b"".join(x.as_bytes() for x in sub) if isinstance(sub, list) else b""
+            except Exception:
+                payload = b""
+        payload = payload or b""
+        if not fn:
+            ext = {"application/pdf": "pdf", "message/rfc822": "eml"}.get(ctype, "bin")
+            fn = "附件.%s" % ext
+        fn = re.sub(r"[\r\n]+", " ", fn).replace("/", "_").replace("\\", "_").strip() or "附件.bin"
+        out.append((fn, payload))
+    return out
+
+
+def count_attachments(raw):
+    try:
+        return len(extract_attachments(email.message_from_bytes(raw)))
+    except Exception:
+        return 0
+
+
+def _human_size(n):
+    if n >= 1024 * 1024:
+        return "%.1f MB" % (n / 1024 / 1024)
+    if n >= 1024:
+        return "%.1f KB" % (n / 1024)
+    return "%d B" % n
+
+
+def send_attachments(tg, chat_id, idx, msg):
+    """把非图片附件作为文件发送。返回成功发送的附件数。"""
+    import io
+    sent = 0
+    for fn, payload in extract_attachments(msg):
+        if len(payload) > DOC_LIMIT:
+            tg_send_text_kb(tg, chat_id, "📎 第 %d 封的附件：%s（%s）超过 Telegram 机器人 50 MB 的上传限制，未发送。"
+                            % (idx, fn, _human_size(len(payload))))
+            continue
+        if not payload:
+            tg_send_text_kb(tg, chat_id, "📎 第 %d 封的附件：%s 内容为空，未发送。" % (idx, fn))
+            continue
+        try:
+            tg.call("sendDocument", with_keyboard({"chat_id": chat_id, "caption": "📎 第 %d 封的附件" % idx}),
+                    files={"document": (fn, io.BytesIO(payload))}, timeout=180)
+            sent += 1
+        except fr.TGError:
+            tg_send_text_kb(tg, chat_id, "📎 第 %d 封的附件发送失败。" % idx)
+    return sent
+
+
+
+
+def send_recent_mail(tg, chat_id, idx, raw, img_dir, tess, lang, uid=None):
     """按新邮件相同的格式发送一封邮件及其图片，并附上按钮键盘。返回 (正文是否发送成功, 发出的图片数, 验证结果)。"""
     msg = email.message_from_bytes(raw)
     frm = fr.fmt_from(msg.get("From")).replace("\n", " ")
     subj = (fr.dec(msg.get("Subject")) or "(无主题)").replace("\n", " ").replace("\r", " ")
-    date = fr.fmt_date(msg.get("Date"))
+    date = fr.fmt_date(msg.get("Date"), INTERNALDATES.get(uid))
     try:
         verdict, vdetail = fr.judge_sender(msg, raw)
     except Exception as e:
         verdict, vdetail = "未验证", "说明：验证过程出错：" + type(e).__name__
     reason = fr.short_reason(verdict, vdetail)
-    text = ("📧 第 %d 封\n寄件人：%s\n主题：%s\n时间（东京）：%s\n验证：%s %s%s"
+    text = ("📧 第 %d 封\n寄件人：%s\n主题：%s\n时间（北京）：%s\n验证：%s %s%s"
             % (idx, frm, subj, date, fr.VERDICT_EMOJI.get(verdict, ""), verdict,
                ("（%s）" % reason) if reason else ""))
-    if not tg_send_text_kb(tg, chat_id, text):
+    # 标题栏截图：作为这封邮件的第一条消息发送
+    card = None
+    try:
+        card = render_header_card(idx, frm, subj, date, verdict, reason,
+                                  os.path.join(img_dir, "header_%d.png" % idx))
+    except Exception:
+        card = None
+    if card:
+        short = "📧 第 %d 封 · 标题栏" % idx
+        caption = text if len(text) <= fr.TG_CAPTION_LIMIT else short
+        sent_card = False
+        try:
+            with open(card, "rb") as f:
+                tg.call("sendPhoto", with_keyboard({"chat_id": chat_id, "caption": caption}),
+                        files={"photo": (os.path.basename(card), f)}, timeout=120)
+            sent_card = True
+        except fr.TGError:
+            sent_card = False
+        if sent_card:
+            if caption is not text and not tg_send_text_kb(tg, chat_id, text):
+                return False, 0, verdict
+        elif not tg_send_text_kb(tg, chat_id, text):
+            return False, 0, verdict
+    elif not tg_send_text_kb(tg, chat_id, text):
         return False, 0, verdict
     photos = 0
     for j, (path, ctype, fn, size) in enumerate(extract_images(msg, idx, img_dir), 1):
@@ -360,6 +474,7 @@ def send_recent_mail(tg, chat_id, idx, raw, img_dir, tess, lang):
             pass
         if extra:
             tg_send_text_kb(tg, chat_id, extra)
+    send_attachments(tg, chat_id, idx, msg)
     return True, photos, verdict
 
 
@@ -442,21 +557,23 @@ class Bot:
             counts = {"官方": 0, "可疑": 0, "未验证": 0}
             photos = 0
             img_total = 0
+            att_total = 0
             shown = 0
             for i, uid in enumerate(uids, 1):
                 raw = fetch_body(M, uid)
                 if not raw:
                     continue
-                ok, ph, v = send_recent_mail(self.tg, self.chat_id, i, raw, img_dir, tess, lang)
+                ok, ph, v = send_recent_mail(self.tg, self.chat_id, i, raw, img_dir, tess, lang, uid)
                 if not ok:
                     break
                 shown += 1
                 photos += ph
                 img_total += count_images(raw)
+                att_total += count_attachments(raw)
                 counts[v] = counts.get(v, 0) + 1
             tg_send_text_kb(self.tg, self.chat_id,
-                            "📊 最近 %d 封（最新在前）：✅ 官方 %d，⚠️ 可疑 %d，❔ 未验证 %d；图片 %d 张，已发送 %d 张。"
-                            % (shown, counts["官方"], counts["可疑"], counts["未验证"], img_total, photos))
+                            "📊 最近 %d 封（最新在前）：✅ 官方 %d，⚠️ 可疑 %d，❔ 未验证 %d；图片 %d 张，已发送 %d 张；附件 %d 个。"
+                            % (shown, counts["官方"], counts["可疑"], counts["未验证"], img_total, photos, att_total))
             self.replies += 1
         except Exception as e:
             log("错误：回复最近邮件时出错（%s）" % type(e).__name__)
@@ -575,14 +692,16 @@ def check_mail_once(state, tg, chat_id, first_check):
         sent_now = set()
         verdicts_sent = []
         img_total_sent = 0
+        att_total_sent = 0
         for i, uid in enumerate(sorted(to_send), 1):
             raw = fetch_body(M, uid)
             if not raw:
                 failed += 1
                 continue
-            ok, ph, _v = send_one_mail_kb(tg, chat_id, i, raw, img_dir, tess, lang)
+            ok, ph, _v = send_one_mail_kb(tg, chat_id, i, raw, img_dir, tess, lang, uid)
             photos += ph
             img_total_sent += count_images(raw)
+            att_total_sent += count_attachments(raw)
             if ok:
                 ok_count += 1
                 sent_now.add(uid)
@@ -601,9 +720,9 @@ def check_mail_once(state, tg, chat_id, first_check):
             counts = {"官方": 0, "可疑": 0, "未验证": 0}
             for v in verdicts_sent:
                 counts[v] = counts.get(v, 0) + 1
-            tg_send_text_kb(tg, chat_id, "📊 汇总：共 %d 封新邮件；✅ 官方 %d，⚠️ 可疑 %d，❔ 未验证 %d；图片 %d 张，已发送 %d 张。"
+            tg_send_text_kb(tg, chat_id, "📊 汇总：共 %d 封新邮件；✅ 官方 %d，⚠️ 可疑 %d，❔ 未验证 %d；图片 %d 张，已发送 %d 张；附件 %d 个。"
                             % (ok_count, counts.get("官方", 0), counts.get("可疑", 0), counts.get("未验证", 0),
-                               img_total_sent, photos))
+                               img_total_sent, photos, att_total_sent))
         new_state["last_uid"] = progress
         new_state["sent"] = sorted(sent_prev | sent_now)[-KEEP_SENT:]
         new_state["uidvalidity"] = uv
@@ -628,8 +747,8 @@ def check_mail_once(state, tg, chat_id, first_check):
             pass
 
 
-def send_one_mail_kb(tg, chat_id, idx, raw, img_dir, tess, lang):
-    return send_recent_mail(tg, chat_id, idx, raw, img_dir, tess, lang)
+def send_one_mail_kb(tg, chat_id, idx, raw, img_dir, tess, lang, uid=None):
+    return send_recent_mail(tg, chat_id, idx, raw, img_dir, tess, lang, uid)
 
 
 def main_loop():
@@ -720,6 +839,203 @@ def main_loop():
             save_state(st)
     log("本次在线 %d 秒，检查邮件 %d 次，回复按钮请求 %d 次" % (int(time.monotonic() - start), checks, bot.recent_requests))
     return rc
+
+
+
+# ---------------- v4：标题栏截图 ----------------
+
+HEADER_FONT_CANDIDATES = [
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    "C:/Windows/Fonts/msyh.ttc",
+    "C:/Windows/Fonts/simhei.ttf",
+]
+_FONT_CACHE = {}
+_HEADER_WARNED = {"done": False}
+
+
+def find_cjk_font(bold=False):
+    key = "bold" if bold else "regular"
+    if key in _FONT_CACHE:
+        return _FONT_CACHE[key]
+    cands = list(HEADER_FONT_CANDIDATES)
+    if bold:
+        cands = ["/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"] + cands
+    env = os.environ.get("HEADER_FONT", "").strip()
+    if env:
+        cands.insert(0, env)
+    found = None
+    for p in cands:
+        if os.path.isfile(p):
+            found = p
+            break
+    if not found:
+        try:
+            import subprocess
+            out = subprocess.run(["fc-list", ":lang=zh", "file"], capture_output=True, text=True, timeout=10).stdout
+            files = [l.split(":")[0].strip() for l in out.splitlines() if l.strip()]
+            files.sort(key=lambda f: (0 if ("Bold" in f) == bold else 1, 0 if f.endswith((".ttc", ".otf", ".ttf")) else 1))
+            found = files[0] if files else None
+        except Exception:
+            found = None
+    _FONT_CACHE[key] = found
+    return found
+
+
+def _load_font(path, size):
+    from PIL import ImageFont
+    # Noto CJK ttc: index 0 is JP; SC is usually index 2. Try SC first, fall back to 0.
+    if path.lower().endswith(".ttc") and "noto" in os.path.basename(path).lower():
+        for idx in (2, 0):
+            try:
+                return ImageFont.truetype(path, size, index=idx)
+            except Exception:
+                continue
+    return ImageFont.truetype(path, size)
+
+
+def _wrap(draw, text, font, max_w, max_lines=4):
+    lines, cur = [], ""
+    for ch in text:
+        if draw.textlength(cur + ch, font=font) <= max_w:
+            cur += ch
+        else:
+            lines.append(cur)
+            cur = ch
+            if len(lines) >= max_lines:
+                break
+    if len(lines) < max_lines and cur:
+        lines.append(cur)
+    elif len(lines) >= max_lines:
+        # truncated
+        last = lines[-1]
+        while last and draw.textlength(last + "…", font=font) > max_w:
+            last = last[:-1]
+        lines[-1] = last + "…"
+    return lines or [""]
+
+
+VERDICT_STYLE = {
+    "官方": {"bg": (22, 150, 80), "label": "官方", "icon": "check"},
+    "可疑": {"bg": (230, 126, 20), "label": "可疑", "icon": "warn"},
+    "未验证": {"bg": (120, 128, 140), "label": "未验证", "icon": "question"},
+}
+
+
+def render_header_card(idx, frm, subj, date, verdict, reason, out_path):
+    """生成标题栏截图 PNG。成功返回路径，失败返回 None（调用方退回纯文字）。"""
+    try:
+        from PIL import Image, ImageDraw
+    except Exception:
+        if not _HEADER_WARNED["done"]:
+            log("提示：未安装 Pillow，标题栏截图改为纯文字发送")
+            _HEADER_WARNED["done"] = True
+        return None
+    reg = find_cjk_font(False)
+    bold = find_cjk_font(True) or reg
+    if not reg:
+        if not _HEADER_WARNED["done"]:
+            log("提示：没有找到中文字体，标题栏截图改为纯文字发送")
+            _HEADER_WARNED["done"] = True
+        return None
+    try:
+        S = 2  # 2x 清晰度
+        W = 900 * S
+        pad = 32 * S
+        label_w = 175 * S
+        f_title = _load_font(bold, 24 * S)
+        f_label = _load_font(reg, 24 * S)
+        f_value = _load_font(reg, 26 * S)
+        f_value_b = _load_font(bold, 27 * S)
+        f_badge = _load_font(bold, 34 * S)
+        f_small = _load_font(reg, 21 * S)
+
+        probe = ImageDraw.Draw(Image.new("RGB", (10, 10)))
+        value_w = W - pad * 2 - label_w
+        rows = [
+            ("寄件人", frm or "(未知)", f_value_b),
+            ("主题", subj or "(无主题)", f_value),
+            ("时间（北京）", date or "", f_value),
+        ]
+        wrapped = [_wrap(probe, v, fnt, value_w, 4 if lab == "主题" else 3) for lab, v, fnt in rows]
+        line_h = 38 * S
+        row_gap = 16 * S
+        style = VERDICT_STYLE.get(verdict, VERDICT_STYLE["未验证"])
+        reason_lines = _wrap(probe, reason, f_small, W - pad * 2 - 20 * S, 3) if reason else []
+
+        header_h = 76 * S
+        rows_h = sum(len(w) * line_h + row_gap for w in wrapped)
+        badge_h = 76 * S
+        reason_h = (len(reason_lines) * 30 * S + 10 * S) if reason_lines else 0
+        H = header_h + 22 * S + rows_h + 8 * S + badge_h + reason_h + 26 * S
+
+        img = Image.new("RGB", (W, H), (236, 240, 245))
+        d = ImageDraw.Draw(img)
+        # 卡片
+        m = 12 * S
+        d.rounded_rectangle((m, m, W - m, H - m), radius=22 * S, fill=(255, 255, 255), outline=(214, 220, 228), width=2)
+        # 顶部色条
+        d.rounded_rectangle((m, m, W - m, m + header_h), radius=22 * S, fill=(38, 70, 120))
+        d.rectangle((m, m + header_h - 22 * S, W - m, m + header_h), fill=(38, 70, 120))
+        d.text((pad + 6 * S, m + header_h // 2), "邮件标题栏", font=f_title, fill=(255, 255, 255), anchor="lm")
+        tag = "第 %d 封" % idx
+        tw = d.textlength(tag, font=f_title)
+        d.rounded_rectangle((W - pad - tw - 28 * S, m + 18 * S, W - pad + 4 * S, m + header_h - 18 * S),
+                            radius=20 * S, fill=(255, 255, 255))
+        d.text((W - pad - tw / 2 - 12 * S, m + header_h // 2), tag, font=f_title, fill=(38, 70, 120), anchor="mm")
+
+        y = m + header_h + 22 * S
+        for (lab, _v, fnt), lines in zip(rows, wrapped):
+            d.text((pad + 6 * S, y + line_h // 2), lab, font=f_label, fill=(110, 118, 130), anchor="lm")
+            for ln in lines:
+                d.text((pad + label_w, y + line_h // 2), ln, font=fnt, fill=(28, 32, 40), anchor="lm")
+                y += line_h
+            y += row_gap
+            d.line((pad, y - row_gap // 2, W - pad, y - row_gap // 2), fill=(236, 239, 243), width=2)
+
+        # 验证徽章
+        y += 8 * S
+        label = style["label"]
+        icon_d = 40 * S
+        text_w = d.textlength(label, font=f_badge)
+        bw = 26 * S + icon_d + 14 * S + text_w + 30 * S
+        bx0 = pad
+        by0 = y
+        d.rounded_rectangle((bx0, by0, bx0 + bw, by0 + badge_h), radius=badge_h // 2, fill=style["bg"])
+        cx = bx0 + 26 * S + icon_d // 2
+        cy = by0 + badge_h // 2
+        r = icon_d // 2
+        d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=(255, 255, 255))
+        col = style["bg"]
+        lw = 5 * S
+        if style["icon"] == "check":
+            d.line((cx - 17 * S // 2 * 2, cy + 1 * S, cx - 5 * S, cy + 12 * S), fill=col, width=lw)
+            d.line((cx - 5 * S, cy + 12 * S, cx + 18 * S, cy - 12 * S), fill=col, width=lw)
+        elif style["icon"] == "warn":
+            d.line((cx, cy - 17 * S, cx, cy + 5 * S), fill=col, width=lw + S)
+            d.ellipse((cx - 4 * S, cy + 11 * S, cx + 4 * S, cy + 19 * S), fill=col)
+        else:
+            qf = _load_font(bold, 32 * S)
+            d.text((cx, cy), "?", font=qf, fill=col, anchor="mm")
+        d.text((bx0 + 26 * S + icon_d + 14 * S, cy), label, font=f_badge, fill=(255, 255, 255), anchor="lm")
+        y = by0 + badge_h
+
+        if reason_lines:
+            y += 10 * S
+            for ln in reason_lines:
+                d.text((pad + 8 * S, y), ln, font=f_small, fill=(90, 96, 106))
+                y += 30 * S
+        img.save(out_path, "PNG", optimize=True)
+        return out_path
+    except Exception as e:
+        if not _HEADER_WARNED["done"]:
+            log("提示：生成标题栏截图失败（%s），改为纯文字发送" % type(e).__name__)
+            _HEADER_WARNED["done"] = True
+        return None
 
 
 if __name__ == "__main__":
