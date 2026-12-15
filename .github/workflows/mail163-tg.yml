@@ -1,0 +1,71 @@
+name: 163 mail to Telegram
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      send_latest:
+        description: '首次运行时是否把最新 1 封邮件作为测试发送（true/false）'
+        required: false
+        default: 'false'
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: mail163-tg
+  cancel-in-progress: false
+
+jobs:
+  check-mail:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      MAIL163_EMAIL: ${{ secrets.MAIL163_EMAIL }}
+      MAIL163_AUTHCODE: ${{ secrets.MAIL163_AUTHCODE }}
+      TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+      TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+      POLL_LOOKBACK: ${{ vars.POLL_LOOKBACK }}
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - name: 下载代码
+        uses: actions/checkout@v4
+
+      - name: 遮蔽敏感信息
+        run: |
+          for v in "$MAIL163_EMAIL" "$MAIL163_AUTHCODE" "$TG_BOT_TOKEN" "$TG_CHAT_ID"; do
+            if [ -n "$v" ]; then echo "::add-mask::$v"; fi
+          done
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --quiet --disable-pip-version-check -r requirements.txt
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tesseract-ocr tesseract-ocr-chi-sim > /dev/null
+
+      - name: 恢复上次进度
+        uses: actions/cache/restore@v4
+        with:
+          path: .state
+          key: mail163-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            mail163-state-
+
+      - name: 检查新邮件并发送到 Telegram
+        env:
+          FIRST_RUN_SEND_LATEST: ${{ github.event.inputs.send_latest || 'false' }}
+        run: python mail163_github.py
+
+      - name: 保存本次进度
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .state
+          key: mail163-state-${{ github.run_id }}-${{ github.run_attempt }}
