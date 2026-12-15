@@ -152,7 +152,7 @@ def connect_and_login(account=None):
         return None, "邮箱登录失败"
     # 163 要求登录后、SELECT 前发送 IMAP ID
     imaplib.Commands["ID"] = ("AUTH", "SELECTED")
-    ident = '("name" "myclient" "version" "1.0.0" "vendor" "myclient" "support-email" "myclient@example.com")"'
+    ident = '("name" "myclient" "version" "1.0.0" "vendor" "myclient" "support-email" "%s")' % acc_email
     try:
         M.xatom("ID", ident)
     except Exception:
