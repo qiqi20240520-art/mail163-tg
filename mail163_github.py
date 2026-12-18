@@ -8,6 +8,7 @@
 v13：多人使用——管理员（TG_CHAT_ID）审核同意后，其他人才能使用；未授权的人收不到任何邮件内容。
 v15：官方验证只认准 service@mail.alipay.com。
 v17：/find 全信箱扫描，可跨轮接续，/stopfind 可停止。
+v19：付款方实名提醒同时检查主题、正文、附件名、PDF 和 ZIP；命中只加提醒，照常转发。
 v14：互不干扰、同步发送——每个人一条独立线路同时处理；每个邮箱保持一条常驻 IMAP 连接（断线自动重连）。"""
 import email
 import imaplib
@@ -671,11 +672,21 @@ def send_recent_mail(tg, chat_id, idx, raw, img_dir, tess, lang, uid=None):
     text = "\n".join(lines)
     payer_res = payer_results_for_mail(msg, tess, lang)
     matched = [k for k, st, ln in payer_res if st == "相符"]
-    if matched:
+    other_hit = False
+    if not matched:
+        try:
+            other_hit = payer_found_elsewhere(msg)
+        except Exception:
+            other_hit = False
+        if other_hit:
+            # v19：主题/正文/附件名/ZIP 命中，按一封「相符」计入汇总（不记录名字或内容）
+            PAYER_COUNTS["相符"] = PAYER_COUNTS.get("相符", 0) + 1
+    if matched or other_hit:
         pl = payer_match_line()
-        if len(payer_res) > 1:
+        if matched and len(payer_res) > 1:
             pl += "（PDF 附件 %s）" % "、".join(str(k) for k in matched)
-        text += "\n" + pl
+        if pl not in text:
+            text += "\n" + pl
     # v12：不再发送列表行图片，邮件文字作为普通文字消息发送（保留原文字格式、加粗和拆分）
     if not tg_send_text_kb(tg, chat_id, text):
         return False, 0, verdict
@@ -1272,7 +1283,215 @@ def _find_worker(bot, chat, ctl, announce):
                 FIND_THREADS.pop(str(chat), None)
 
 
+def bs_deep_info(bs_text):
+    """v19 第二阶段用：返回 [能否解析, [[PDF 部分 section, 编码]], [[ZIP 部分 section, 编码]], [[正文部分 section, 编码]]]。"""
+    node = _bs_parse(bs_text or "")
+    if node is None:
+        return [False, [], [], []]
+    parts = []
+    try:
+        _bs_walk(node, None, True, parts)
+    except Exception:
+        return [False, [], [], []]
+    pdfs, zips, body = [], [], []
+    for sec, typ, sub, att, fn, enc in parts:
+        is_pdf = sub == "PDF" or bool(re.search(r"\.pdf\b", fn or "", re.I))
+        is_zip = (typ == "APPLICATION" and sub in ("ZIP", "X-ZIP-COMPRESSED", "X-ZIP")) or bool(re.search(r"\.zip\b", fn or "", re.I))
+        if is_pdf:
+            pdfs.append([sec, enc])
+        elif is_zip:
+            zips.append([sec, enc])
+        elif typ == "TEXT" and sub in ("PLAIN", "HTML") and not att and not fn:
+            body.append([sec, enc])
+    if not pdfs and re.search(r"\.pdf\b", _bs_dec(bs_text or ""), re.I):
+        return [False, [], [], body]  # 看得到 PDF 但定位不到部分：保守地取全文
+    return [True, pdfs, zips, body]
+
+
+def find_fetch_parts(M, uid, sections):
+    """v19：只取指定部分（BODY.PEEK[section]），返回 [(section, 解码传输编码后的字节)]。只读。"""
+    if not sections:
+        return []
+    items = " ".join("BODY.PEEK[%s]" % s for s, _e in sections)
+    typ, data = M.uid("FETCH", str(uid), "(%s)" % items)
+    if typ != "OK":
+        raise imaplib.IMAP4.error("fetch parts")
+    lits = [lit for _d, lit in _fetch_items(data) if lit is not None]
+    out = []
+    for (sec, enc), lit in zip(sections, lits):
+        out.append((sec, _decode_transfer(lit, enc)))
+    return out
+
+
+def _pdf_blob_contains_keyword(blob, keyword):
+    """PDF 字节里的文字层是否含关键词（不做 OCR）。"""
+    if not blob or blob[:5] != b"%PDF-" and b"%PDF-" not in blob[:1024]:
+        if not blob:
+            return False
+    fd, path = tempfile.mkstemp(suffix=".pdf", prefix="findpdf_")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(blob)
+        texts, _err = pdf_texts(path, None, None, allow_ocr=False)
+    except Exception:
+        return False
+    finally:
+        try:
+            os.remove(path)
+        except Exception:
+            pass
+    kw = keyword.casefold()
+    return any(kw in (t or "").casefold() for t in texts)
+
+
+def _bs_collect_names(node, out, depth=0):
+    if not isinstance(node, list) or depth > 50:
+        return
+    if node and isinstance(node[0], list):  # multipart：各子部分 + 自身参数
+        for child in node:
+            if isinstance(child, list):
+                _bs_collect_names(child, out, depth + 1)
+            else:
+                break
+        return
+    if len(node) > 2 and isinstance(node[2], list):
+        p = _bs_params(node[2])
+        for k in ("NAME", "NAME*"):
+            if p.get(k):
+                out.append(_bs_dec(p[k]))
+    for el in node[3:]:
+        if isinstance(el, list) and el and isinstance(el[0], str) and el[0].upper() in ("ATTACHMENT", "INLINE"):
+            if len(el) > 1:
+                p = _bs_params(el[1])
+                for k in ("FILENAME", "FILENAME*"):
+                    if p.get(k):
+                        out.append(_bs_dec(p[k]))
+        elif isinstance(el, list) and el and isinstance(el[0], list):
+            _bs_collect_names(el, out, depth + 1)  # message/rfc822 内嵌邮件
+
+
+def bs_attachment_names(bs_text):
+    """v19：BODYSTRUCTURE 里的附件文件名（解码后，含 NAME / FILENAME）。解析失败返回空列表。"""
+    node = _bs_parse(bs_text or "")
+    if node is None:
+        return []
+    out = []
+    try:
+        _bs_collect_names(node, out)
+    except Exception:
+        return out
+    return [n for n in out if n]
+
+
+def _stage1_contains(ent, keyword):
+    """v19 第一阶段：只看主题、寄件人和附件文件名。"""
+    if _header_contains(ent.get("hdr") or b"", keyword):
+        return True
+    kw = keyword.casefold()
+    try:
+        return any(kw in (n or "").casefold() for n in bs_attachment_names(ent.get("bs") or ""))
+    except Exception:
+        return False
+
+
+def _zip_blob_contains(data, keyword, depth=0):
+    """v19：ZIP 里的文件名或可读内容（文本类、PDF 文字层、内层 ZIP）是否含关键词。损坏、加密、超大都安全跳过。"""
+    import zipfile
+    if not data or len(data) > DOC_LIMIT:
+        return False
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(data))
+    except Exception:
+        return False
+    kw = keyword.casefold()
+    try:
+        infos = zf.infolist()
+        budget = ZIP_MAX_TOTAL_BYTES
+        checked = 0
+        for info in infos:
+            try:
+                names = _zip_member_names(info)
+                if any(kw in (n or "").casefold() for n in names):
+                    return True
+            except Exception:
+                continue
+            if checked >= ZIP_MAX_ENTRIES or budget <= 0:
+                continue
+            try:
+                if info.is_dir() or (info.flag_bits & 0x1):
+                    continue
+                names_low = [n.lower() for n in names]
+                is_text = any(n.endswith(_ZIP_TEXT_EXT) for n in names_low)
+                is_pdfm = any(n.endswith(".pdf") for n in names_low)
+                is_zipm = any(n.endswith(".zip") for n in names_low) and depth < ZIP_MAX_NESTED
+                if not (is_text or is_pdfm or is_zipm):
+                    continue
+                if info.file_size > ZIP_MAX_MEMBER_BYTES or info.file_size > budget:
+                    continue
+                checked += 1
+                with zf.open(info) as fh:
+                    blob = fh.read(min(ZIP_MAX_MEMBER_BYTES, budget) + 1)
+                if len(blob) > min(ZIP_MAX_MEMBER_BYTES, budget):
+                    continue
+                budget -= len(blob)
+                if is_zipm and blob[:2] == b"PK":
+                    if _zip_blob_contains(blob, keyword, depth + 1):
+                        return True
+                elif is_pdfm or blob[:5] == b"%PDF-":
+                    fd, path = tempfile.mkstemp(suffix=".pdf", prefix="findzip_")
+                    try:
+                        with os.fdopen(fd, "wb") as f:
+                            f.write(blob)
+                        texts, _err = pdf_texts(path, None, None, allow_ocr=False)
+                    finally:
+                        try:
+                            os.remove(path)
+                        except Exception:
+                            pass
+                    if any(kw in (t or "").casefold() for t in texts):
+                        return True
+                elif is_text:
+                    t = _decode_zip_text(blob)
+                    if kw in t.casefold() or _text_contains(blob, keyword):
+                        return True
+            except Exception:
+                continue
+        return False
+    except Exception:
+        return False
+    finally:
+        try:
+            zf.close()
+        except Exception:
+            pass
+
+
+def mail_zip_contains_keyword(raw, keyword):
+    """v19：邮件里的 ZIP 附件（文件名或内容）是否含关键词。"""
+    try:
+        msg = email.message_from_bytes(raw)
+        for _fn, payload in _zip_attachments(msg):
+            if _zip_blob_contains(payload, keyword):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _bs_has_zip(bs_text):
+    try:
+        if any(re.search(r"\.zip\b", n or "", re.I) for n in bs_attachment_names(bs_text)):
+            return True
+        return bool(re.search(r'"(?:APPLICATION|application)"\s+"(?:ZIP|X-ZIP-COMPRESSED)"', bs_text or "", re.I))
+    except Exception:
+        return False
+
+
 def _find_worker_inner(bot, chat, ctl, announce):
+    """v19：两阶段查找。
+    第一阶段（快扫）：只用 BODYSTRUCTURE + 主题/寄件人筛选，按主题、寄件人、附件文件名匹配，不下载不匹配邮件的正文和附件；
+    第二阶段（静默深入）：对第一阶段没匹配的邮件检查正文和 PDF/ZIP 附件内容，跳过已发送的 UID；
+    第二阶段跨轮暂停时不另发提示，只保存进度。"""
     chat = str(chat)
     tg = bot.tg
     job = _find_jobs(load_state()).get(chat)
@@ -1310,22 +1529,45 @@ def _find_worker_inner(bot, chat, ctl, announce):
     uv, all_uids = res
     restarted = False
     if str(job.get("uidvalidity") or "") != str(uv):
-        if job.get("cursor_uid") is not None or int(job.get("checked") or 0) > 0:
+        if job.get("cursor_uid") is not None or int(job.get("checked") or 0) > 0 or job.get("phase") == "deep":
             restarted = True
-        job.update({"uidvalidity": str(uv), "cursor_uid": None, "checked": 0, "found": 0, "total": len(all_uids)})
+        job.update({"uidvalidity": str(uv), "cursor_uid": None, "checked": 0, "found": 0, "total": len(all_uids),
+                    "phase": "fast", "matched_uids": [], "deep_cursor_uid": None, "deep_checked": 0, "deep_meta": {}})
         if not _save_find_job(chat, ctl.token, job):
             return
     if restarted:
         tg_send_text_kb(tg, chat, "⚠️ 邮箱内容有变动，之前的查找进度已失效，将从头重新扫描全部邮件。")
+    # 兼容旧版（v17/v18）保存的任务：没有 phase / matched_uids 时按第一阶段继续
+    phase = "deep" if job.get("phase") == "deep" else "fast"
+    legacy_above = None
+    if "phase" not in job and job.get("cursor_uid") is not None:
+        # 旧版（v17/v18）任务：cursor_uid 以上（更新）的邮件已经完整检查并发送过，第二阶段不再碰它们
+        try:
+            legacy_above = int(job.get("cursor_uid"))
+        except Exception:
+            legacy_above = None
+    elif job.get("legacy_above") is not None:
+        try:
+            legacy_above = int(job.get("legacy_above"))
+        except Exception:
+            legacy_above = None
+    try:
+        matched_uids = set(int(x) for x in (job.get("matched_uids") or []))
+    except Exception:
+        matched_uids = set()
     cursor = job.get("cursor_uid")
-    todo = [u for u in all_uids if cursor is None or u < int(cursor)][::-1]  # 最新在前
+    deep_cursor = job.get("deep_cursor_uid")
     checked = int(job.get("checked") or 0)
+    deep_checked = int(job.get("deep_checked") or 0)
     found = int(job.get("found") or 0)
-    total = int(job.get("total") or 0) or (checked + len(todo))
+    total = int(job.get("total") or 0) or len(all_uids)
     with FIND_JOBS_LOCK:
         a = FIND_ACTIVE.get(chat)
         if a is not None and a.get("token") == ctl.token:
             a.update({"checked": checked, "found": found, "total": total})
+    deep_meta = job.get("deep_meta")
+    if not isinstance(deep_meta, dict):
+        deep_meta = {}
     progress_mid = job.get("progress_mid")
     if announce and not ctl.cancelled():
         progress_mid = _find_send_progress(tg, chat, "🔍 开始扫描当前邮箱（%s）全部 %d 封邮件，查找「%s」…（中途可发 /stopfind 停止）"
@@ -1335,8 +1577,16 @@ def _find_worker_inner(bot, chat, ctl, announce):
             _save_find_job(chat, ctl.token, job)
     prog = {"checked": checked, "t": time.monotonic()}
 
+    def _edit_progress(text):
+        if progress_mid is None or ctl.cancelled():
+            return
+        try:
+            tg.call("editMessageText", with_keyboard({"chat_id": chat, "message_id": progress_mid, "text": text}))
+        except Exception:
+            pass
+
     def _progress(force=False):
-        """v18：定期更新开始扫描那条消息，显示实时进度。"""
+        """v18：定期更新开始扫描那条消息，显示实时进度（第一阶段）。"""
         if progress_mid is None or ctl.cancelled():
             return
         if not force and checked - prog["checked"] < FIND_PROGRESS_EVERY and time.monotonic() - prog["t"] < FIND_PROGRESS_SECONDS:
@@ -1345,17 +1595,7 @@ def _find_worker_inner(bot, chat, ctl, announce):
             return
         prog["checked"] = checked
         prog["t"] = time.monotonic()
-        try:
-            tg.call("editMessageText", with_keyboard({
-                "chat_id": chat, "message_id": progress_mid,
-                "text": "🔍 查找「%s」：已查 %d / %d 封，找到 %d 封…（中途可发 /stopfind 停止）" % (keyword, checked, total, found)}))
-        except Exception:
-            pass
-
-    hits = None
-    searched = False
-    paused = False
-    idx = found
+        _edit_progress("🔍 查找「%s」：已查 %d / %d 封，找到 %d 封…（中途可发 /stopfind 停止）" % (keyword, checked, total, found))
 
     def _state_alive():
         cur = _find_jobs(load_state()).get(chat)
@@ -1363,75 +1603,225 @@ def _find_worker_inner(bot, chat, ctl, announce):
 
     def _save_progress():
         j = dict(job)
-        j.update({"cursor_uid": cursor, "checked": checked, "found": found, "total": total})
+        j.update({"cursor_uid": cursor, "checked": checked, "found": found, "total": total, "phase": phase,
+                  "matched_uids": sorted(matched_uids), "deep_cursor_uid": deep_cursor, "deep_checked": deep_checked,
+                  "deep_meta": deep_meta, "legacy_above": legacy_above})
         job.update(j)
         return _save_find_job(chat, ctl.token, j)
 
-    pos = 0
-    while pos < len(todo):
+    def _send_match(uid, raw, idx):
+        rend = render_mail(addr, idx, raw, uid)  # v18：只对命中的邮件做完整渲染，且不放进渲染缓存
+        try:
+            play_ops(tg, chat, rend)
+        finally:
+            del rend
+
+    paused = False
+    stop_all = False  # 取消 / 任务被替换
+
+    def _check_stop():
+        nonlocal stop_all
         if ctl.cancelled():
+            stop_all = True
+            return True
+        if not _state_alive():
+            ctl.dead = True
+            stop_all = True
+            return True
+        return False
+
+    # ---------------- 第一阶段：主题 / 寄件人 / 附件文件名 快扫 ----------------
+    if phase == "fast":
+        todo = [u for u in all_uids if cursor is None or u < int(cursor)][::-1]  # 最新在前
+        pos = 0
+        while pos < len(todo):
+            if _check_stop():
+                break
+            if _find_time_up():
+                paused = True
+                break
+            batch = todo[pos:pos + FIND_BATCH]
+            ok_b, scr = sess.run(lambda M, b=batch: find_fetch_screening(M, b), _find_wait(wait), _notice)
+            if not ok_b:
+                paused = True
+                if not FIND_STOP.is_set():
+                    log("查找：读取邮箱失败，留待下一轮")
+                break
+            batch_paused = False
+            for uid in batch:
+                if _check_stop():
+                    break
+                if _find_time_up():
+                    batch_paused = True
+                    break
+                ent = scr.get(uid)
+                if ent is not None:
+                    try:
+                        deep_meta[str(uid)] = bs_deep_info(ent.get("bs") or "")
+                    except Exception:
+                        pass
+                if ent is not None and uid not in matched_uids and _stage1_contains(ent, keyword):
+                    ok_f, raw = sess.run(lambda M, u=uid: fetch_body(M, u), _find_wait(wait), _notice)
+                    if not ok_f:
+                        batch_paused = True
+                        break
+                    if raw:
+                        if _check_stop():
+                            break
+                        _send_match(uid, raw, found + 1)
+                        matched_uids.add(uid)
+                        found += 1
+                    raw = None
+                checked += 1
+                cursor = uid
+                with FIND_JOBS_LOCK:
+                    a = FIND_ACTIVE.get(chat)
+                    if a is not None and a.get("token") == ctl.token:
+                        a.update({"checked": checked, "found": found, "total": total})
+                pos += 1
+                ent = None
+                _progress()
+            scr = None
+            gc.collect()
+            if stop_all:
+                break
+            if batch_paused:
+                paused = True
+                _save_progress()
+                break
+            _save_progress()
+        if ctl.cancel.is_set() or ctl.dead:
+            return
+        if not _state_alive():
+            return
+        if paused or pos < len(todo):
+            _save_progress()
+            tg_send_text_kb(tg, chat, "⏳ 查找进行中：本轮已查 %d / %d 封（已找到 %d 封），下一轮接力会自动继续。"
+                            % (checked, total, found))
+            log("查找：本轮暂停，已查 %d/%d 封，匹配 %d 封" % (checked, total, found))
+            return
+        # 第一阶段完成：进入第二阶段
+        phase = "deep"
+        deep_cursor = None
+        deep_checked = 0
+        if not _save_progress():
+            return
+        _edit_progress("🔍 档名/主题快扫完成（共 %d 封，先找到 %d 封），正在后台静默深入检查正文与附件内容…" % (total, found))
+        log("查找：档名/主题快扫完成，已查 %d 封，匹配 %d 封，开始深入检查" % (checked, found))
+
+    # ---------------- 第二阶段：静默深入检查正文与 PDF/ZIP 附件内容 ----------------
+    hits = None
+    searched = False
+    todo2 = [u for u in all_uids if deep_cursor is None or u < int(deep_cursor)][::-1]
+    pos = 0
+    paused = False
+    while pos < len(todo2):
+        if _check_stop():
             break
         if _find_time_up():
             paused = True
             break
-        if not _state_alive():
-            ctl.dead = True
-            break
-        batch = todo[pos:pos + FIND_BATCH]
-        if not searched:
-            ok_s, hs = sess.run(lambda M: find_server_search(M, keyword), _find_wait(wait), _notice)
-            searched = True
-            hits = hs if ok_s else None
-            log("查找：服务器全文搜索%s" % ("可用" if hits is not None else "不可用，改用本地检查"))
-        ok_b, scr = sess.run(lambda M, b=batch: find_fetch_screening(M, b), _find_wait(wait), _notice)
-        if not ok_b:
-            if FIND_STOP.is_set():
-                paused = True
-            else:
-                paused = True
-                log("查找：读取邮箱失败，留待下一轮")
-            break
+        batch = todo2[pos:pos + FIND_BATCH]
         batch_paused = False
-        batch_start = cursor
+        scr = None
         for uid in batch:
-            if ctl.cancelled():
+            if _check_stop():
                 break
             if _find_time_up():
-                batch_paused = True  # v18：提前暂停，保存进度，保证本轮正常结束
+                batch_paused = True
                 break
-            if not _state_alive():
-                ctl.dead = True
-                break
-            ent = scr.get(uid)
-            match = False
+            if uid in matched_uids or (legacy_above is not None and uid > legacy_above):
+                deep_checked += 1
+                deep_cursor = uid
+                pos += 1
+                continue
             raw = None
-            if ent is None:
-                pass  # 邮件已被删除
-            else:
-                need_full = False
-                if _header_contains(ent.get("hdr") or b"", keyword):
-                    match = True
+            match = False
+            info = deep_meta.get(str(uid))
+            if scr is None and not (isinstance(info, list) and len(info) == 4):
+                # 只有第一阶段没记下结构信息的邮件（旧版任务）才重新读取 BODYSTRUCTURE
+                ok_b, scr = sess.run(lambda M, b=batch: find_fetch_screening(M, b), _find_wait(wait), _notice)
+                if not ok_b:
+                    scr = None
+                    batch_paused = True
+                    if not FIND_STOP.is_set():
+                        log("查找：读取邮箱失败，留待下一轮")
+                    break
+            if not (isinstance(info, list) and len(info) == 4):
+                if scr is None:
+                    if not searched:
+                        ok_s, hs = sess.run(lambda M: find_server_search(M, keyword), _find_wait(wait), _notice)
+                        searched = True
+                        hits = hs if ok_s else None
+                        log("查找：服务器全文搜索%s" % ("可用" if hits is not None else "不可用，改用本地检查"))
+                    ok_b, scr = sess.run(lambda M, b=batch: find_fetch_screening(M, b), _find_wait(wait), _notice)
+                    if not ok_b:
+                        scr = None
+                        batch_paused = True
+                        if not FIND_STOP.is_set():
+                            log("查找：读取邮箱失败，留待下一轮")
+                        break
+                ent = scr.get(uid)
+                if ent is None:
+                    info = "deleted"
                 else:
-                    parsed, has_pdf, body_secs = bs_analyze(ent.get("bs") or "")
-                    if has_pdf or not parsed:
-                        need_full = True
-                    elif hits is not None:
-                        need_full = uid in hits
-                    elif body_secs:
-                        ok_t, blob = sess.run(lambda M, u=uid, s=body_secs: find_fetch_sections(M, u, s), _find_wait(wait), _notice)
-                        if not ok_t:
+                    info = bs_deep_info(ent.get("bs") or "")
+                    if not searched:
+                        ok_s, hs = sess.run(lambda M: find_server_search(M, keyword), _find_wait(wait), _notice)
+                        searched = True
+                        hits = hs if ok_s else None
+                        log("查找：服务器全文搜索%s" % ("可用" if hits is not None else "不可用，改用本地检查"))
+            if info != "deleted":
+                parsed, pdfs, zips, body_secs = info
+                need_full = False
+                if not parsed:
+                    need_full = True
+                else:
+                    # PDF / ZIP 附件：只取该附件部分检查，不下载整封
+                    att_secs = [tuple(x) for x in pdfs] + [tuple(x) for x in zips]
+                    if att_secs:
+                        ok_p, parts_data = sess.run(lambda M, u=uid, s_=att_secs: find_fetch_parts(M, u, s_), _find_wait(wait), _notice)
+                        if not ok_p:
                             batch_paused = True
                             break
-                        if blob and _text_contains(blob, keyword):
+                        pdf_set = set(x[0] for x in pdfs)
+                        for sec, blob in parts_data or []:
+                            if not blob:
+                                continue
+                            if sec in pdf_set:
+                                if _pdf_blob_contains_keyword(blob, keyword):
+                                    match = True
+                                    break
+                            elif _zip_blob_contains(blob, keyword):
+                                match = True
+                                break
+                        parts_data = None
+                    if not match:
+                        if hits is None and not searched:
+                            ok_s, hs = sess.run(lambda M: find_server_search(M, keyword), _find_wait(wait), _notice)
+                            searched = True
+                            hits = hs if ok_s else None
+                            log("查找：服务器全文搜索%s" % ("可用" if hits is not None else "不可用，改用本地检查"))
+                        if hits is not None:
+                            if uid in hits:
+                                need_full = True  # 服务器认为整封（含正文）有关键词，取全文核对
+                        elif body_secs:
+                            secs_t = [tuple(x) for x in body_secs]
+                            ok_t, blob = sess.run(lambda M, u=uid, s_=secs_t: find_fetch_sections(M, u, s_), _find_wait(wait), _notice)
+                            if not ok_t:
+                                batch_paused = True
+                                break
+                            if blob and _text_contains(blob, keyword):
+                                need_full = True
+                            blob = None
+                        elif not att_secs:
                             need_full = True
-                    else:
-                        need_full = True
                 if need_full and not match:
                     ok_f, raw = sess.run(lambda M, u=uid: fetch_body(M, u), _find_wait(wait), _notice)
                     if not ok_f:
                         batch_paused = True
                         break
-                    if raw and mail_contains_keyword(raw, keyword):
+                    if raw and (mail_contains_keyword(raw, keyword) or mail_zip_contains_keyword(raw, keyword)):
                         match = True
                 if match:
                     if raw is None:
@@ -1440,18 +1830,13 @@ def _find_worker_inner(bot, chat, ctl, announce):
                             batch_paused = True
                             break
                     if raw:
-                        if ctl.cancelled() or not _state_alive():
-                            ctl.dead = ctl.dead or not ctl.cancel.is_set()
+                        if _check_stop():
                             break
-                        idx += 1
-                        rend = render_mail(addr, idx, raw, uid)  # v18：只对命中的邮件做完整渲染，且不放进渲染缓存
-                        try:
-                            play_ops(tg, chat, rend)
-                        finally:
-                            del rend
+                        _send_match(uid, raw, found + 1)
+                        matched_uids.add(uid)
                         found += 1
-            checked += 1
-            cursor = uid
+            deep_checked += 1
+            deep_cursor = uid
             with FIND_JOBS_LOCK:
                 a = FIND_ACTIVE.get(chat)
                 if a is not None and a.get("token") == ctl.token:
@@ -1459,10 +1844,9 @@ def _find_worker_inner(bot, chat, ctl, announce):
             pos += 1
             raw = None
             ent = None
-            _progress()
         scr = None
         gc.collect()
-        if ctl.cancelled():
+        if stop_all:
             break
         if batch_paused:
             paused = True
@@ -1475,11 +1859,10 @@ def _find_worker_inner(bot, chat, ctl, announce):
         return
     if not _state_alive():
         return
-    if paused or pos < len(todo):
+    if paused or pos < len(todo2):
         _save_progress()
-        tg_send_text_kb(tg, chat, "⏳ 查找进行中：本轮已查 %d / %d 封（已找到 %d 封），下一轮接力会自动继续。"
-                        % (checked, total, found))
-        log("查找：本轮暂停，已查 %d/%d 封，匹配 %d 封" % (checked, total, found))
+        # v19：第二阶段静默暂停，不另发提示，下一轮接力自动继续
+        log("查找：深入检查本轮暂停，已深入检查 %d/%d 封，匹配 %d 封" % (deep_checked, total, found))
         return
     _remove_find_job(chat, ctl.token)
     if found:
@@ -1487,6 +1870,7 @@ def _find_worker_inner(bot, chat, ctl, announce):
     else:
         text = "🔍 全信箱查找完成：共查 %d 封，没有找到包含「%s」的邮件。" % (checked, keyword)
     tg_send_text_kb(tg, chat, text)
+    _edit_progress("🔍 全信箱深入确认完成：共查 %d 封，总计找到 %d 封包含「%s」的邮件。" % (checked, found, keyword))
     log("查找：全信箱查找完成，已查 %d 封，匹配 %d 封" % (checked, found))
 
 
@@ -3329,6 +3713,213 @@ def payer_results_for_mail(msg, tess, lang):
         PAYER_COUNTS[st] = PAYER_COUNTS.get(st, 0) + 1
         res.append((k, st, line))
     return res
+
+
+# ---------------- v19：付款方实名提醒扩展到主题、正文、附件名、PDF 和 ZIP ----------------
+# 只在设置了 PAYER_NAME 时生效。PDF 附件仍沿用原来的回单付款方核对；
+# 另外只要主题、正文、任一附件名、ZIP 里的文件名或 ZIP 里可读文件的内容中出现 PAYER_NAME，也显示同一行提醒。
+# 命中后照常转发邮件和全部附件，只多显示提醒，不拦截。
+
+ZIP_MAX_ENTRIES = 100                     # 每个 ZIP 最多检查的条目数
+ZIP_MAX_TOTAL_BYTES = 10 * 1024 * 1024    # 每个 ZIP 最多解压的总字节数
+ZIP_MAX_MEMBER_BYTES = 10 * 1024 * 1024   # 单个条目解压后的上限
+ZIP_MAX_NESTED = 2                        # ZIP 里再套 ZIP 的层数上限
+_ZIP_TEXT_EXT = (".txt", ".csv", ".html", ".htm", ".xml", ".json", ".log")
+_ZIP_TYPES = ("application/zip", "application/x-zip-compressed", "application/x-zip", "multipart/x-zip")
+
+
+def _payer_contains(text):
+    """文字里是否出现 PAYER_NAME（NFKC 统一全半角、忽略空白和大小写）。"""
+    name = _norm_name(PAYER.get("name") or "")
+    if not name or not text:
+        return False
+    return name.casefold() in _norm_name(text).casefold()
+
+
+def _all_attachment_names(msg):
+    """所有附件（含图片附件）的解码文件名。"""
+    out = []
+    try:
+        parts = list(msg.walk())
+    except Exception:
+        return out
+    for part in parts:
+        try:
+            if part.is_multipart():
+                continue
+            raw_fn = part.get_filename()
+            if raw_fn:
+                out.append(fr.dec(raw_fn) or "")
+        except Exception:
+            continue
+    return out
+
+
+def _is_zip(fn, ctype, payload):
+    if (fn or "").lower().endswith(".zip") or (ctype or "").lower() in _ZIP_TYPES:
+        return True
+    return bool(payload) and payload[:4] in (b"PK\x03\x04", b"PK\x05\x06") and (ctype or "").lower() in (
+        "application/octet-stream", "binary/octet-stream", "")
+
+
+def _zip_attachments(msg):
+    """ZIP 附件：(文件名, 字节)。"""
+    out = []
+    try:
+        parts = list(msg.walk())
+    except Exception:
+        return out
+    for part in parts:
+        try:
+            if part.is_multipart():
+                continue
+            fn = fr.dec(part.get_filename()) or ""
+            disp = (part.get_content_disposition() or "").lower()
+            ctype = part.get_content_type()
+            if ctype in ("text/plain", "text/html") and disp != "attachment" and not fn:
+                continue
+            if not (disp == "attachment" or fn):
+                continue
+            payload = part.get_payload(decode=True) or b""
+            if _is_zip(fn, ctype, payload):
+                out.append((fn, payload))
+        except Exception:
+            continue
+    return out
+
+
+def _zip_member_names(info):
+    """ZIP 条目名的可能写法：UTF-8 标志位按 UTF-8；否则 zipfile 按 cp437 解码，中文 ZIP 常是 GBK/CP936，需还原。"""
+    names = [info.filename or ""]
+    if not (info.flag_bits & 0x800):
+        try:
+            raw = (info.filename or "").encode("cp437")
+        except Exception:
+            raw = None
+        if raw is not None:
+            for enc in ("utf-8", "gb18030"):
+                try:
+                    names.append(raw.decode(enc))
+                except Exception:
+                    pass
+    return names
+
+
+def _decode_zip_text(data):
+    for enc in ("utf-8", "gb18030", "gbk"):
+        try:
+            return data.decode(enc)
+        except Exception:
+            continue
+    return data.decode("utf-8", "replace")
+
+
+def _zip_pdf_contains(data):
+    """ZIP 里的 PDF：只取文字层，不做 OCR。"""
+    fd, path = tempfile.mkstemp(suffix=".pdf", prefix="payerzip_")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        texts, _err = pdf_texts(path, None, None, allow_ocr=False)
+    finally:
+        try:
+            os.remove(path)
+        except Exception:
+            pass
+    return any(_payer_contains(t) for t in texts)
+
+
+def _zip_contains_payer(data, depth=0):
+    """ZIP 字节里（条目名或可读内容）是否出现 PAYER_NAME。损坏、加密、超大都安全跳过。"""
+    import zipfile
+    if not data or len(data) > DOC_LIMIT:
+        return False
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(data))
+    except Exception:
+        return False
+    try:
+        try:
+            infos = zf.infolist()
+        except Exception:
+            return False
+        budget = ZIP_MAX_TOTAL_BYTES
+        checked = 0
+        for info in infos:
+            try:
+                for nm in _zip_member_names(info):
+                    if _payer_contains(nm):
+                        return True
+            except Exception:
+                continue
+            if checked >= ZIP_MAX_ENTRIES or budget <= 0:
+                continue  # 超出上限：不再读内容，但仍检查后面条目的文件名
+            try:
+                if info.is_dir() or (info.flag_bits & 0x1):
+                    continue  # 目录或加密条目
+                names_low = [n.lower() for n in _zip_member_names(info)]
+                is_text = any(n.endswith(_ZIP_TEXT_EXT) for n in names_low)
+                is_pdfm = any(n.endswith(".pdf") for n in names_low)
+                is_zipm = any(n.endswith(".zip") for n in names_low) and depth < ZIP_MAX_NESTED
+                if not (is_text or is_pdfm or is_zipm):
+                    continue
+                if info.file_size > ZIP_MAX_MEMBER_BYTES or info.file_size > budget:
+                    continue
+                checked += 1
+                with zf.open(info) as fh:
+                    blob = fh.read(min(ZIP_MAX_MEMBER_BYTES, budget) + 1)
+                if len(blob) > min(ZIP_MAX_MEMBER_BYTES, budget):
+                    continue
+                budget -= len(blob)
+                if is_zipm and blob[:2] == b"PK":
+                    if _zip_contains_payer(blob, depth + 1):
+                        return True
+                elif is_pdfm or blob[:5] == b"%PDF-":
+                    if _zip_pdf_contains(blob):
+                        return True
+                elif is_text:
+                    if _payer_contains(_decode_zip_text(blob)):
+                        return True
+            except Exception:
+                continue  # 密码错误、CRC 错误、不支持的压缩方式等
+        return False
+    except Exception:
+        return False
+    finally:
+        try:
+            zf.close()
+        except Exception:
+            pass
+
+
+def payer_found_elsewhere(msg):
+    """v19：主题、正文、附件名或 ZIP 内容里是否出现 PAYER_NAME。未设置 PAYER_NAME 时返回 False。"""
+    if not payer_enabled():
+        return False
+    try:
+        if _payer_contains(fr.dec(msg.get("Subject")) or ""):
+            return True
+    except Exception:
+        pass
+    try:
+        for t in _find_body_texts(msg):
+            if _payer_contains(t):
+                return True
+    except Exception:
+        pass
+    try:
+        for n in _all_attachment_names(msg):
+            if _payer_contains(n):
+                return True
+    except Exception:
+        pass
+    try:
+        for _fn, payload in _zip_attachments(msg):
+            if _zip_contains_payer(payload):
+                return True
+    except Exception:
+        pass
+    return False
 
 
 def payer_summary_text():
