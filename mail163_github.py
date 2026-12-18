@@ -609,67 +609,142 @@ def _human_size(n):
     return "%d B" % n
 
 
-def send_attachments(tg, chat_id, idx, msg, payer_res=None):
-    """把非图片附件作为文件发送。返回成功发送的附件数。"""
+def send_attachments(tg, chat_id, idx, msg, payer_res=None, merge=None):
+    """把非图片附件作为文件发送。返回成功发送的附件数。
+    v20：merge 不为空时，把方案 B 的邮件信息作为第 1 个附件的说明（caption）一起发出（一封一气泡）。
+    merge = {"caption": 文字, "entities": [...], "fallback": 可调用对象（附件发送失败时改用文字消息补发邮件信息）}。
+    v20：付款方提醒只出现在邮件信息里（一次），附件说明不再重复。"""
     import io
     sent = 0
+    first = True
     for fn, payload in extract_attachments(msg):
         if len(payload) > DOC_LIMIT:
-            extra_line = ""
-            if payer_res and is_pdf(fn, payload):
-                extra_line = ("\n" + payer_match_line()) if any(st == "相符" for _k, st, _l in payer_res) else ""
             tg_send_text_kb(tg, chat_id, "📎 附件：%s（%s）超过 Telegram 机器人 50 MB 的上传限制，未发送。"
-                            % (fn, _human_size(len(payload))) + extra_line)
+                            % (fn, _human_size(len(payload))))
             continue
         if not payload:
             tg_send_text_kb(tg, chat_id, "📎 附件：%s 内容为空，未发送。" % fn)
             continue
         caption = "📎 附件"
-        if payer_res and is_pdf(fn, payload):
-            k = sum(1 for f2, p2 in extract_attachments(msg)[:extract_attachments(msg).index((fn, payload)) + 1] if is_pdf(f2, p2))
-            for kk, st, ln in payer_res:
-                if kk == k and st == "相符":
-                    caption += "\n" + payer_match_line()
+        ents = []
+        carry = None
+        if first and merge:
+            caption = merge["caption"]
+            ents = list(merge.get("entities") or [])
+            carry = merge.get("fallback")
+        first = False
         try:
             ddata = with_keyboard({"chat_id": chat_id, "caption": caption})
-            dents = bold_payer_entities(caption)
-            if dents:
-                ddata["caption_entities"] = json.dumps(dents, ensure_ascii=False)
-            tg.call("sendDocument", ddata,
-                    files={"document": (fn, io.BytesIO(payload))}, timeout=180)
+            if ents:
+                ddata["caption_entities"] = json.dumps(ents, ensure_ascii=False)
+            if carry is not None:
+                _v20_call_carrier(tg, "sendDocument", ddata, {"document": (fn, io.BytesIO(payload))}, 180, carry)
+            else:
+                tg.call("sendDocument", ddata,
+                        files={"document": (fn, io.BytesIO(payload))}, timeout=180)
             sent += 1
         except fr.TGError:
             tg_send_text_kb(tg, chat_id, "📎 附件发送失败。")
     return sent
 
 
+def _v20_call_carrier(tg, method, data, files, timeout, fallback):
+    """发送承载邮件信息的第 1 个附件。录制时把补发信息记在这一步上，真正发送失败时由 play_ops 补发；
+    直接发送时（非录制）失败就当场补发文字。"""
+    if isinstance(tg, RecordingTG):
+        tg.call(method, data, files=files, timeout=timeout)
+        if tg.ops:
+            tg.ops[-1]["fallback"] = fallback
+        return
+    try:
+        tg.call(method, data, files=files, timeout=timeout)
+    except fr.TGError:
+        if not _v20_send_text(tg, data.get("chat_id"), fallback["text"], fallback["entities"]):
+            raise
+        if method == "sendDocument":
+            tg_send_text_kb(tg, data.get("chat_id"), "📎 附件发送失败。")
+
+
+def _v20_sender_addr(from_raw):
+    """寄件：只写邮箱地址；解析不出地址时退回解码后的 From。"""
+    try:
+        for _name, addr in getaddresses_safe(from_raw):
+            addr = (addr or "").strip()
+            if "@" in addr:
+                return addr
+    except Exception:
+        pass
+    return (fr.dec(from_raw) or "(未知)").replace("\n", " ").replace("\r", " ").strip() or "(未知)"
+
+
+def plan_b_text(msg, raw, uid, verdict, reason):
+    """v20 方案 B：返回 (文字, 主题行)。
+    第 1 行 主题（加粗）；第 2 行 验证 · 时间；第 3 行 寄件：地址；第 4 行 邮箱：完整邮箱地址。"""
+    subj = (fr.dec(msg.get("Subject")) or "").replace("\n", " ").replace("\r", " ").strip() or "(无主题)"
+    date = fr.fmt_date(msg.get("Date"), INTERNALDATES.get(uid))
+    dt_bj = mail_datetime_bj(msg.get("Date"), INTERNALDATES.get(uid))
+    tm = dt_bj.strftime("%m-%d %H:%M") if dt_bj else (date or "")
+    if verdict == "官方":
+        vline = "✅ 官方 · " + tm
+    elif verdict == "可疑":
+        vline = "⚠️ 可疑" + (("（%s）" % reason) if reason else "") + " · " + tm
+    else:
+        vline = "❔ 未验证" + (("（%s）" % reason) if reason else "") + " · " + tm
+    lines = [subj, vline, "寄件：" + _v20_sender_addr(msg.get("From")),
+             "邮箱：" + (CURRENT.get("label") or "")]
+    return "\n".join(lines), subj
+
+
+def plan_b_entities(text, subj):
+    """方案 B 的加粗实体（UTF-16 偏移）：主题行 + 付款方实名。"""
+    ents = []
+    if subj and text.startswith(subj):
+        ents.append({"type": "bold", "offset": 0, "length": u16len(subj)})
+    ents.extend(bold_payer_entities(text))
+    return ents
+
+
+def _v20_send_text(tg, chat_id, text, ents):
+    """按方案 B 发送文字消息（自动拆分，每段重新计算实体偏移）。返回是否全部成功。"""
+    ok = True
+    parts = fr.split_text(text, fr.TG_MSG_LIMIT)
+    offset_chars = 0
+    for part in parts:
+        try:
+            data = with_keyboard({"chat_id": chat_id, "text": part})
+            if len(parts) == 1:
+                pe = ents
+            else:
+                i = text.find(part, offset_chars)
+                i = max(i, 0)
+                base = u16len(text[:i])
+                plen = u16len(part)
+                pe = []
+                for e in ents:
+                    o, l = e["offset"] - base, e["length"]
+                    if o >= 0 and o + l <= plen:
+                        pe.append(dict(e, offset=o))
+                offset_chars = i + len(part)
+            if pe:
+                data["entities"] = json.dumps(pe, ensure_ascii=False)
+            tg.call("sendMessage", data)
+        except fr.TGError:
+            ok = False
+            break
+    return ok
 
 
 def send_recent_mail(tg, chat_id, idx, raw, img_dir, tess, lang, uid=None):
-    """按新邮件相同的格式发送一封邮件及其图片，并附上按钮键盘。返回 (正文是否发送成功, 发出的图片数, 验证结果)。"""
+    """v20 方案 B：一封邮件尽量只占一个气泡——有可发送的附件（或图片）时，把邮件信息放进第 1 个附件/图片的说明里；
+    否则（没有附件、第 1 个附件过大/为空、说明超过 1024）先发文字消息，再照常发附件。
+    返回 (邮件信息是否发送成功, 发出的图片数, 验证结果)。"""
     msg = email.message_from_bytes(raw)
-    frm = fr.fmt_from(msg.get("From")).replace("\n", " ")
-    subj = (fr.dec(msg.get("Subject")) or "(无主题)").replace("\n", " ").replace("\r", " ")
-    date = fr.fmt_date(msg.get("Date"), INTERNALDATES.get(uid))
     try:
         verdict, vdetail = fr.judge_sender(msg, raw)
     except Exception as e:
         verdict, vdetail = "未验证", "说明：验证过程出错：" + type(e).__name__
     reason = fr.short_reason(verdict, vdetail)
-    dt_bj = mail_datetime_bj(msg.get("Date"), INTERNALDATES.get(uid))
-    sender_name = sender_display_name(msg.get("From"))
-    lines = []
-    if CURRENT.get("label"):
-        lines.append("📮 " + CURRENT["label"])
-    lines.append("寄件人：" + sender_with_address(msg.get("From")))
-    lines.append("主题：" + subj)
-    lines.append("时间：" + (dt_bj.strftime("%m-%d %H:%M") if dt_bj else (date or "")))
-    vword = verdict if verdict in ("官方", "可疑") else "未验证"
-    vline = "验证：%s %s" % (fr.VERDICT_EMOJI.get(verdict, "❔"), vword)
-    if reason:
-        vline += "（%s）" % reason
-    lines.append(vline)
-    text = "\n".join(lines)
+    text, subj = plan_b_text(msg, raw, uid, verdict, reason)
     payer_res = payer_results_for_mail(msg, tess, lang)
     matched = [k for k, st, ln in payer_res if st == "相符"]
     other_hit = False
@@ -683,28 +758,43 @@ def send_recent_mail(tg, chat_id, idx, raw, img_dir, tess, lang, uid=None):
             PAYER_COUNTS["相符"] = PAYER_COUNTS.get("相符", 0) + 1
     if matched or other_hit:
         pl = payer_match_line()
-        if matched and len(payer_res) > 1:
-            pl += "（PDF 附件 %s）" % "、".join(str(k) for k in matched)
         if pl not in text:
             text += "\n" + pl
-    # v12：不再发送列表行图片，邮件文字作为普通文字消息发送（保留原文字格式、加粗和拆分）
-    if not tg_send_text_kb(tg, chat_id, text):
-        return False, 0, verdict
+    ents = plan_b_entities(text, subj)
+
+    # 预先判断第 1 个会被发出的媒体：图片在前，非图片附件在后（与 v19 顺序一致）
+    imgs = extract_images(msg, idx, img_dir)
+    atts = extract_attachments(msg)
+    first_kind = None
+    if imgs:
+        first_kind = "photo"
+    else:
+        for fn, payload in atts:
+            if payload and len(payload) <= DOC_LIMIT:
+                first_kind = "doc"
+                break
+            first_kind = "skip"  # 第 1 个附件过大或为空：退回文字消息
+            break
+    merge = first_kind in ("photo", "doc") and u16len(text) <= fr.TG_CAPTION_LIMIT
+
+    fb_info = {"text": text, "entities": ents}
+
+    if not merge:
+        if not _v20_send_text(tg, chat_id, text, ents):
+            return False, 0, verdict
     _mark = getattr(tg, "mark_head_done", None)  # v14：录制时标记「正文」已结束（之后的失败不影响整封邮件的成败）
-    if _mark:
+    if _mark and not merge:
         _mark()
-    # 不再发送正文截图，正文中的内嵌图片照常单独发送
-    inline_parts = []
-    inline_ids = set(id(p) for p in inline_parts)
+    inline_ids = set()
     photos = 0
-    for j, (path, ctype, fn, size, part) in enumerate(extract_images(msg, idx, img_dir), 1):
+    photo_carried = False
+    for j, (path, ctype, fn, size, part) in enumerate(imgs, 1):
         ocr = ""
         if tess:
             t = fr.ocr(tess, path, lang)
             if t and not t.startswith("[识别失败"):
                 ocr = t
         if id(part) in inline_ids:
-            # 内嵌图片已在邮件截图中显示，不再单独发送；只补充识别文字
             if ocr:
                 tg_send_text_kb(tg, chat_id, "🔎 第 %d 封内嵌图片 %d 的识别文字：\n%s" % (idx, j, ocr))
             continue
@@ -714,16 +804,33 @@ def send_recent_mail(tg, chat_id, idx, raw, img_dir, tess, lang, uid=None):
         if len(caption) > fr.TG_CAPTION_LIMIT:
             caption = head
             extra = ("第 %d 封 图片 %d 的识别文字：\n" % (idx, j)) + ocr if ocr else ""
+        carry = merge and first_kind == "photo" and not photo_carried
+        if carry:
+            caption = text
+            photo_carried = True
+            if ocr:
+                extra = ("第 %d 封 图片 %d 的识别文字：\n" % (idx, j)) + ocr
         try:
+            pdata = with_keyboard({"chat_id": chat_id, "caption": caption})
+            if carry:
+                pdata["caption_entities"] = json.dumps(ents, ensure_ascii=False)
             with open(path, "rb") as f:
-                tg.call("sendPhoto", with_keyboard({"chat_id": chat_id, "caption": caption}),
-                        files={"photo": (os.path.basename(path), f)}, timeout=120)
+                if carry:
+                    _v20_call_carrier(tg, "sendPhoto", pdata, {"photo": (os.path.basename(path), f)}, 120, fb_info)
+                else:
+                    tg.call("sendPhoto", pdata, files={"photo": (os.path.basename(path), f)}, timeout=120)
             photos += 1
         except fr.TGError:
             pass
         if extra:
             tg_send_text_kb(tg, chat_id, extra)
-    send_attachments(tg, chat_id, idx, msg, payer_res)
+    if _mark and merge and first_kind == "photo":
+        _mark()
+    send_attachments(tg, chat_id, idx, msg, payer_res,
+                     merge={"caption": text, "entities": ents, "fallback": fb_info}
+                     if (merge and first_kind == "doc") else None)
+    if _mark and merge and first_kind == "doc":
+        _mark()
     return True, photos, verdict
 
 
@@ -2168,6 +2275,18 @@ def play_ops(tg, chat, rend):
         try:
             tg.call(op["method"], d, files=files, timeout=op["timeout"])
         except fr.TGError:
+            if op.get("fallback"):
+                # v20：承载邮件信息的第 1 个附件发送失败，改用文字消息补发邮件信息，信息不丢失
+                fb = op["fallback"]
+                try:
+                    fb_ok = bool(_v20_send_text(tg, chat, fb["text"], fb["entities"]))
+                except fr.TGError:
+                    fb_ok = False
+                if not fb_ok:
+                    return False, photos
+                if op["method"] == "sendDocument":
+                    tg_send_text_kb(tg, chat, "📎 附件发送失败。")
+                continue
             if op["head"]:
                 return False, photos
             if op["method"] == "sendDocument":
@@ -2680,9 +2799,10 @@ class Bot:
         st = prepare_accounts_state(load_state())
         cur = selected_account_for(st, chat)[0]
         rows = []
-        for n, (e, _c) in enumerate(ACCOUNTS, 1):
+        for e, _c in ACCOUNTS:
+            # v20：按钮只显示邮箱地址，不再带「1. 」「2. 」编号；当前选中的邮箱前标 ✅
             mark = "✅ " if e == cur else ""
-            rows.append([{"text": "%s%d. %s" % (mark, n, e), "callback_data": "mb:" + account_key(e)}])
+            rows.append([{"text": "%s%s" % (mark, e), "callback_data": "mb:" + account_key(e)}])
         return "🔀 请选择要查看「%s」的邮箱（当前：%s）" % (BUTTON_TEXT, cur), rows
 
     def refresh_switch_menu(self, chat, msg):
