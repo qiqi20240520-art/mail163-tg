@@ -7,6 +7,7 @@
 所有配置来自环境变量（仓库 Secrets / Variables），没有任何交互输入。
 v13：多人使用——管理员（TG_CHAT_ID）审核同意后，其他人才能使用；未授权的人收不到任何邮件内容。
 v15：官方验证只认准 service@mail.alipay.com。
+v17：/find 全信箱扫描，可跨轮接续，/stopfind 可停止。
 v14：互不干扰、同步发送——每个人一条独立线路同时处理；每个邮箱保持一条常驻 IMAP 连接（断线自动重连）。"""
 import email
 import imaplib
@@ -730,12 +731,12 @@ def classify_command(text):
         return "users"
     if cmd == "/find":
         return "find"
+    if cmd == "/stopfind":
+        return "stopfind"
     return None
 
 
-# ---------------- v16：/find 关键词（在当前邮箱最近的邮件里查找） ----------------
-FIND_SCAN_LIMIT = 50     # 每次最多查看最近多少封
-FIND_MAX_RESULTS = 5     # 最多显示多少封匹配的邮件
+# ---------------- v16/v17：/find 关键词 ----------------
 FIND_USAGE = "用法：/find 关键词（例如：/find 支付宝）"
 
 
@@ -822,6 +823,579 @@ def mail_contains_keyword(raw, keyword):
         pass
     return False
 
+
+
+# ---------------- v17：/find 全信箱扫描（可跨轮接续）+ /stopfind ----------------
+# /find 关键词：从最新往最旧扫描当前邮箱收件箱里的全部邮件，不限 50 封、不限 5 封；找到一封立刻发给该用户。
+# 快速筛选（全程只读：EXAMINE + BODY.PEEK，不使用 STORE）：
+#   每批 50 个 UID，只取 BODYSTRUCTURE、RFC822.SIZE 和主题/寄件人（BODY.PEEK[HEADER.FIELDS (SUBJECT FROM)]）。
+#   1) 主题或寄件人含关键词            -> 取全文发送；
+#   2) BODYSTRUCTURE 显示有 PDF 附件    -> 取全文，检查正文和 PDF 文字（含 OCR）；
+#   3) 邮箱服务器支持 UID SEARCH TEXT   -> 只对服务器命中的 UID 取全文核对；没命中、没 PDF、标题不含关键词的直接跳过；
+#   4) 服务器不支持全文搜索时          -> 没 PDF 的邮件，按 BODYSTRUCTURE 只取正文部分（text/plain、text/html、
+#      message/rfc822 内嵌邮件）的内容来检查，跳过视频、压缩包、图片等非 PDF 附件；没有正文部分时取全文。
+#      BODYSTRUCTURE 无法解析时，保守地取全文检查。
+# 进度按用户保存在状态文件 find_jobs 里：只记邮箱编号、UIDVALIDITY、关键词、cursor_uid（目前查到的最小 UID）、
+# 总数、已查数、找到数、任务编号。本轮结束前暂停并保存，下一轮启动时自动接着往下查。
+
+FIND_BATCH = 50
+FIND_JOBS_LOCK = threading.RLock()
+FIND_ACTIVE = {}        # chat -> {"token", "cancel": Event, "gen", "checked", "found", "total"}
+FIND_THREADS = {}       # chat -> Thread
+FIND_STOP = threading.Event()
+_FIND_GEN = {"n": 0}
+
+
+def _find_jobs(st):
+    j = (st or {}).get("find_jobs")
+    return j if isinstance(j, dict) else {}
+
+
+def _save_find_job(chat, token, job):
+    """保存进度；只有状态里仍是同一个任务（token 相同）时才写，避免覆盖新任务或复活已停止的任务。"""
+    ok = {"v": False}
+
+    def _f(st):
+        jobs = dict(_find_jobs(st))
+        cur = jobs.get(str(chat))
+        if isinstance(cur, dict) and cur.get("token") == token:
+            jobs[str(chat)] = job
+            st["find_jobs"] = jobs
+            ok["v"] = True
+    update_state(_f)
+    return ok["v"]
+
+
+def _remove_find_job(chat, token=None):
+    def _f(st):
+        jobs = dict(_find_jobs(st))
+        cur = jobs.get(str(chat))
+        if cur is not None and (token is None or (isinstance(cur, dict) and cur.get("token") == token)):
+            jobs.pop(str(chat), None)
+            st["find_jobs"] = jobs
+    update_state(_f)
+
+
+def _is_authorized_chat(chat):
+    s = str(chat)
+    return s == owner_id() or s in authorized_ids(load_state())
+
+
+def _account_by_key(key):
+    for e, c in ACCOUNTS:
+        if account_key(e) == key:
+            return (e, c)
+    return None
+
+
+# ----- BODYSTRUCTURE 解析 -----
+def _bs_parse(s):
+    """把 BODYSTRUCTURE 的 S 表达式解析成嵌套列表（字符串保留为 str，NIL 为 None）。失败返回 None。"""
+    i = s.find("(")
+    if i < 0:
+        return None
+    pos = [i]
+
+    def val():
+        while pos[0] < len(s) and s[pos[0]] == " ":
+            pos[0] += 1
+        if pos[0] >= len(s):
+            raise ValueError
+        ch = s[pos[0]]
+        if ch == "(":
+            pos[0] += 1
+            out = []
+            while True:
+                while pos[0] < len(s) and s[pos[0]] == " ":
+                    pos[0] += 1
+                if pos[0] >= len(s):
+                    raise ValueError
+                if s[pos[0]] == ")":
+                    pos[0] += 1
+                    return out
+                out.append(val())
+        if ch == '"':
+            pos[0] += 1
+            buf = []
+            while pos[0] < len(s) and s[pos[0]] != '"':
+                if s[pos[0]] == "\\" and pos[0] + 1 < len(s):
+                    pos[0] += 1
+                buf.append(s[pos[0]])
+                pos[0] += 1
+            pos[0] += 1
+            return "".join(buf)
+        if ch == "{":  # 字面量形式的字符串
+            j = s.find("}", pos[0])
+            n = int(s[pos[0] + 1:j])
+            k = s.find("\n", j) + 1
+            pos[0] = k + n
+            return s[k:k + n]
+        j = pos[0]
+        while j < len(s) and s[j] not in " ()":
+            j += 1
+        tok = s[pos[0]:j]
+        pos[0] = j
+        return None if tok.upper() == "NIL" else tok
+
+    try:
+        v = val()
+        return v if isinstance(v, list) else None
+    except Exception:
+        return None
+
+
+def _bs_params(lst):
+    d = {}
+    if isinstance(lst, list):
+        for k in range(0, len(lst) - 1, 2):
+            if isinstance(lst[k], str) and isinstance(lst[k + 1], str):
+                d[lst[k].upper()] = lst[k + 1]
+    return d
+
+
+def _bs_dec(v):
+    if not isinstance(v, str):
+        return ""
+    try:
+        return fr.dec(v) or v
+    except Exception:
+        return v
+
+
+def _bs_walk(node, section, top_single, out):
+    """遍历结构，out 收集 (section, 类型, 子类型, 是否附件, 文件名, 编码)。"""
+    if not isinstance(node, list) or not node:
+        return
+    if isinstance(node[0], list):  # multipart
+        n = 0
+        for child in node:
+            if not isinstance(child, list):
+                break
+            n += 1
+            sec = str(n) if section is None else "%s.%d" % (section, n)
+            _bs_walk(child, sec, False, out)
+        return
+    typ = (node[0] or "").upper() if isinstance(node[0], str) else ""
+    sub = (node[1] or "").upper() if len(node) > 1 and isinstance(node[1], str) else ""
+    params = _bs_params(node[2]) if len(node) > 2 else {}
+    enc = (node[5] or "").upper() if len(node) > 5 and isinstance(node[5], str) else ""
+    names = [params.get("NAME", ""), params.get("NAME*", "")]
+    disp_att = False
+    idx = 8 if typ == "TEXT" else 7
+    if typ == "MESSAGE" and sub == "RFC822":
+        idx = 10
+    if len(node) > idx and isinstance(node[idx], list) and node[idx]:
+        d = node[idx]
+        disp_att = isinstance(d[0], str) and d[0].upper() == "ATTACHMENT"
+        dp = _bs_params(d[1]) if len(d) > 1 else {}
+        names += [dp.get("FILENAME", ""), dp.get("FILENAME*", "")]
+    elif len(node) > idx and isinstance(node[idx], str):
+        disp_att = node[idx].upper() == "ATTACHMENT"
+    fn = " ".join(_bs_dec(x) for x in names if x)
+    sec = "1" if (section is None and top_single) else (section or "1")
+    out.append((sec, typ, sub, disp_att, fn, enc))
+    if typ == "MESSAGE" and sub == "RFC822" and len(node) > 8 and isinstance(node[8], list):
+        _bs_walk(node[8], sec, True, out)
+
+
+def bs_analyze(bs_text):
+    """返回 (能否解析, 是否有 PDF, [(正文部分 section, 编码)])。"""
+    node = _bs_parse(bs_text or "")
+    if node is None:
+        return False, False, []
+    parts = []
+    _bs_walk(node, None, True, parts)
+    has_pdf = any(sub == "PDF" or re.search(r"\.pdf\b", fn, re.I) for _s, _t, sub, _a, fn, _e in parts)
+    if not has_pdf and re.search(r"\.pdf\b", _bs_dec(bs_text or ""), re.I):
+        has_pdf = True
+    body = []
+    for sec, typ, sub, att, fn, enc in parts:
+        if typ == "TEXT" and sub in ("PLAIN", "HTML") and not att and not fn:
+            body.append((sec, enc))
+    return True, has_pdf, body
+
+
+def _decode_transfer(data, enc):
+    try:
+        if enc == "BASE64":
+            import base64
+            return base64.b64decode(re.sub(rb"\s+", b"", data), validate=False)
+        if enc == "QUOTED-PRINTABLE":
+            import quopri
+            return quopri.decodestring(data)
+    except Exception:
+        pass
+    return data
+
+
+def _fetch_items(data):
+    """把 UID FETCH 的返回整理成 [(描述字节, 字面量字节或 None)]。"""
+    out = []
+    for p in data or []:
+        if isinstance(p, tuple):
+            out.append((p[0] or b"", p[1] if isinstance(p[1], bytes) else None))
+        elif isinstance(p, bytes):
+            out.append((p, None))
+    return out
+
+
+def find_fetch_screening(M, uids):
+    """一批 UID 的筛选信息：{uid: {"bs": str, "size": int, "hdr": bytes}}。只读。"""
+    uidset = ",".join(str(u) for u in uids)
+    typ, data = M.uid("FETCH", uidset, "(UID RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (SUBJECT FROM)])")
+    res = {}
+    if typ != "OK":
+        raise imaplib.IMAP4.error("fetch screening")
+    for desc, lit in _fetch_items(data):
+        text = desc.decode("utf-8", "replace")
+        m = re.search(r"UID (\d+)", text)
+        if not m:
+            continue
+        uid = int(m.group(1))
+        ent = res.setdefault(uid, {"bs": "", "size": 0, "hdr": b""})
+        sm = re.search(r"RFC822\.SIZE (\d+)", text)
+        if sm:
+            ent["size"] = int(sm.group(1))
+        k = text.upper().find("BODYSTRUCTURE ")
+        if k >= 0:
+            ent["bs"] = text[k + len("BODYSTRUCTURE "):]
+        if lit is not None and "HEADER" in text.upper():
+            ent["hdr"] = lit
+    return res
+
+
+def find_fetch_sections(M, uid, sections):
+    """只取指定正文部分（BODY.PEEK[section]），返回拼接的原始字节。"""
+    items = " ".join("BODY.PEEK[%s]" % s for s, _e in sections)
+    typ, data = M.uid("FETCH", str(uid), "(%s)" % items)
+    if typ != "OK":
+        raise imaplib.IMAP4.error("fetch sections")
+    blobs = []
+    lits = [lit for _d, lit in _fetch_items(data) if lit is not None]
+    for (sec, enc), lit in zip(sections, lits):
+        blobs.append(_decode_transfer(lit, enc))
+    return b"\n".join(blobs)
+
+
+def find_server_search(M, keyword):
+    """尝试服务器全文搜索 UID SEARCH CHARSET UTF-8 TEXT <关键词>。返回 UID 集合；不支持或出错返回 None。"""
+    try:
+        kw = keyword.encode("utf-8")
+        if b'"' in kw or b"\\" in kw or b"\r" in kw or b"\n" in kw:
+            quoted = None
+        else:
+            quoted = b'"' + kw + b'"'
+        if quoted is not None and kw.isascii():
+            typ, data = M.uid("SEARCH", "CHARSET", "UTF-8", "TEXT", quoted.decode("ascii"))
+        else:
+            M.literal = kw
+            typ, data = M.uid("SEARCH", "CHARSET", "UTF-8", "TEXT", None)
+        if typ != "OK":
+            return None
+        blob = b" ".join(x for x in (data or []) if isinstance(x, bytes))
+        return set(int(x) for x in blob.split() if x.isdigit())
+    except _CONN_ERRORS:
+        raise
+    except Exception:
+        return None
+
+
+def _text_contains(blob, keyword):
+    kw = keyword.casefold()
+    import html as htmlmod
+    cands = []
+    raw_txt = None
+    for cs in ("utf-8", "gb18030", "latin-1"):
+        try:
+            raw_txt = blob.decode(cs)
+            break
+        except Exception:
+            continue
+    if raw_txt:
+        t = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", raw_txt)
+        t = re.sub(r"(?s)<[^>]+>", " ", t)
+        cands.append(htmlmod.unescape(t))
+        cands.append(raw_txt)
+    for cs in ("utf-8", "gb18030", "latin-1"):
+        try:
+            cands.append(blob.decode(cs))
+            break
+        except Exception:
+            continue
+    return any(kw in (t or "").casefold() for t in cands)
+
+
+def _header_contains(hdr, keyword):
+    kw = keyword.casefold()
+    try:
+        msg = email.message_from_bytes(hdr)
+        fields = [fr.dec(msg.get("Subject")) or "", fr.fmt_from(msg.get("From")) or "", str(msg.get("From") or "")]
+    except Exception:
+        fields = [hdr.decode("utf-8", "replace")]
+    return any(kw in t.casefold() for t in fields)
+
+
+class _FindCtl:
+    """一个查找任务的运行控制。"""
+
+    def __init__(self, chat, token):
+        self.chat = str(chat)
+        self.token = token
+        self.cancel = threading.Event()
+        self.dead = False   # 任务被替换或状态里已被删除
+
+    def cancelled(self):
+        return self.cancel.is_set() or self.dead
+
+
+def _find_worker(bot, chat, ctl, announce):
+    try:
+        _find_worker_inner(bot, chat, ctl, announce)
+    except Exception as e:  # noqa: BLE001
+        log("错误：查找任务出错（%s）" % type(e).__name__)
+    finally:
+        with FIND_JOBS_LOCK:
+            a = FIND_ACTIVE.get(str(chat))
+            if a is not None and a.get("token") == ctl.token:
+                FIND_ACTIVE.pop(str(chat), None)
+            if FIND_THREADS.get(str(chat)) is threading.current_thread():
+                FIND_THREADS.pop(str(chat), None)
+
+
+def _find_worker_inner(bot, chat, ctl, announce):
+    chat = str(chat)
+    tg = bot.tg
+    job = _find_jobs(load_state()).get(chat)
+    if not isinstance(job, dict) or job.get("token") != ctl.token:
+        return
+    if not _is_authorized_chat(chat):
+        _remove_find_job(chat, ctl.token)
+        log("查找：使用者已无权限，已清除查找任务")
+        return
+    account = _account_by_key(job.get("mailbox_key"))
+    keyword = str(job.get("keyword") or "")
+    if account is None or not keyword:
+        _remove_find_job(chat, ctl.token)
+        tg_send_text_kb(tg, chat, "⚠️ 查找的邮箱已不在列表中，查找已停止。")
+        return
+    addr = account[0]
+    key = account_key(addr)
+    sess = session_for(account)
+    wait = env_int("REQUEST_WAIT_SECONDS", 45, 1)
+
+    def _notice():
+        tg_send_text_kb(tg, chat, "⏳ 正在重新连接邮箱（📮 %s），连上后会自动继续查找。" % addr)
+
+    def _list(M):
+        return uidvalidity(M), uid_search_all(M)
+
+    ok, res = sess.run(_list, wait, _notice)
+    job = dict(job)
+    if not ok:
+        if FIND_STOP.is_set():
+            return
+        tg_send_text_kb(tg, chat, "⚠️ 暂时无法读取邮箱（📮 %s），查找会在下一轮接力时自动重试。" % addr)
+        log("查找：读取邮箱失败，留待下一轮")
+        return
+    uv, all_uids = res
+    restarted = False
+    if str(job.get("uidvalidity") or "") != str(uv):
+        if job.get("cursor_uid") is not None or int(job.get("checked") or 0) > 0:
+            restarted = True
+        job.update({"uidvalidity": str(uv), "cursor_uid": None, "checked": 0, "found": 0, "total": len(all_uids)})
+        if not _save_find_job(chat, ctl.token, job):
+            return
+    if restarted:
+        tg_send_text_kb(tg, chat, "⚠️ 邮箱内容有变动，之前的查找进度已失效，将从头重新扫描全部邮件。")
+    cursor = job.get("cursor_uid")
+    todo = [u for u in all_uids if cursor is None or u < int(cursor)][::-1]  # 最新在前
+    checked = int(job.get("checked") or 0)
+    found = int(job.get("found") or 0)
+    total = int(job.get("total") or 0) or (checked + len(todo))
+    with FIND_JOBS_LOCK:
+        a = FIND_ACTIVE.get(chat)
+        if a is not None and a.get("token") == ctl.token:
+            a.update({"checked": checked, "found": found, "total": total})
+    if announce and not ctl.cancelled():
+        tg_send_text_kb(tg, chat, "🔍 开始扫描当前邮箱（%s）全部 %d 封邮件，查找「%s」…（中途可发 /stopfind 停止）"
+                        % (addr, total, keyword))
+
+    hits = None
+    searched = False
+    paused = False
+    idx = found
+
+    def _state_alive():
+        cur = _find_jobs(load_state()).get(chat)
+        return isinstance(cur, dict) and cur.get("token") == ctl.token
+
+    def _save_progress():
+        j = dict(job)
+        j.update({"cursor_uid": cursor, "checked": checked, "found": found, "total": total})
+        job.update(j)
+        return _save_find_job(chat, ctl.token, j)
+
+    pos = 0
+    while pos < len(todo):
+        if ctl.cancelled():
+            break
+        if FIND_STOP.is_set():
+            paused = True
+            break
+        if not _state_alive():
+            ctl.dead = True
+            break
+        batch = todo[pos:pos + FIND_BATCH]
+        if not searched:
+            ok_s, hs = sess.run(lambda M: find_server_search(M, keyword), wait, _notice)
+            searched = True
+            hits = hs if ok_s else None
+            log("查找：服务器全文搜索%s" % ("可用" if hits is not None else "不可用，改用本地检查"))
+        ok_b, scr = sess.run(lambda M, b=batch: find_fetch_screening(M, b), wait, _notice)
+        if not ok_b:
+            if FIND_STOP.is_set():
+                paused = True
+            else:
+                paused = True
+                log("查找：读取邮箱失败，留待下一轮")
+            break
+        batch_paused = False
+        batch_start = cursor
+        for uid in batch:
+            if ctl.cancelled():
+                break
+            if FIND_STOP.is_set() and cursor != batch_start:
+                batch_paused = True  # 本批至少查一封，避免每轮都在同一批上停住、没有进展
+                break
+            if not _state_alive():
+                ctl.dead = True
+                break
+            ent = scr.get(uid)
+            match = False
+            raw = None
+            if ent is None:
+                pass  # 邮件已被删除
+            else:
+                need_full = False
+                if _header_contains(ent.get("hdr") or b"", keyword):
+                    match = True
+                else:
+                    parsed, has_pdf, body_secs = bs_analyze(ent.get("bs") or "")
+                    if has_pdf or not parsed:
+                        need_full = True
+                    elif hits is not None:
+                        need_full = uid in hits
+                    elif body_secs:
+                        ok_t, blob = sess.run(lambda M, u=uid, s=body_secs: find_fetch_sections(M, u, s), wait, _notice)
+                        if not ok_t:
+                            batch_paused = True
+                            break
+                        if blob and _text_contains(blob, keyword):
+                            need_full = True
+                    else:
+                        need_full = True
+                if need_full and not match:
+                    ok_f, raw = sess.run(lambda M, u=uid: fetch_cached(M, key, uv, u), wait, _notice)
+                    if not ok_f:
+                        batch_paused = True
+                        break
+                    if raw and mail_contains_keyword(raw, keyword):
+                        match = True
+                if match:
+                    if raw is None:
+                        ok_f, raw = sess.run(lambda M, u=uid: fetch_cached(M, key, uv, u), wait, _notice)
+                        if not ok_f:
+                            batch_paused = True
+                            break
+                    if raw:
+                        if ctl.cancelled() or not _state_alive():
+                            ctl.dead = ctl.dead or not ctl.cancel.is_set()
+                            break
+                        idx += 1
+                        rend = get_rendered((key, uv, uid, idx), lambda: render_mail(addr, idx, raw, uid))
+                        play_ops(tg, chat, rend)
+                        found += 1
+            checked += 1
+            cursor = uid
+            with FIND_JOBS_LOCK:
+                a = FIND_ACTIVE.get(chat)
+                if a is not None and a.get("token") == ctl.token:
+                    a.update({"checked": checked, "found": found, "total": total})
+            pos += 1
+        if ctl.cancelled():
+            break
+        if batch_paused:
+            paused = True
+            _save_progress()
+            break
+        _save_progress()
+    if ctl.cancel.is_set():
+        return  # /stopfind 已回复并清除任务
+    if ctl.dead:
+        return
+    if not _state_alive():
+        return
+    if paused or pos < len(todo):
+        _save_progress()
+        tg_send_text_kb(tg, chat, "⏳ 查找进行中：本轮已查 %d / %d 封（已找到 %d 封），下一轮接力会自动继续。"
+                        % (checked, total, found))
+        log("查找：本轮暂停，已查 %d/%d 封，匹配 %d 封" % (checked, total, found))
+        return
+    _remove_find_job(chat, ctl.token)
+    if found:
+        text = "🔍 全信箱查找完成：共查 %d 封，找到 %d 封包含「%s」的邮件。" % (checked, found, keyword)
+    else:
+        text = "🔍 全信箱查找完成：共查 %d 封，没有找到包含「%s」的邮件。" % (checked, keyword)
+    tg_send_text_kb(tg, chat, text)
+    log("查找：全信箱查找完成，已查 %d 封，匹配 %d 封" % (checked, found))
+
+
+def _start_find_thread(bot, chat, token, announce):
+    chat = str(chat)
+    ctl = _FindCtl(chat, token)
+    with FIND_JOBS_LOCK:
+        old = FIND_ACTIVE.get(chat)
+        if old is not None:
+            old["ctl"].cancel.set()
+        FIND_ACTIVE[chat] = {"token": token, "ctl": ctl, "checked": None, "found": None, "total": None}
+        t = threading.Thread(target=_find_worker, args=(bot, chat, ctl, announce), name="find", daemon=True)
+        FIND_THREADS[chat] = t
+    t.start()
+    return ctl
+
+
+def resume_find_jobs(bot):
+    jobs = _find_jobs(load_state())
+    n = 0
+    for chat, job in list(jobs.items()):
+        if not isinstance(job, dict) or not re.fullmatch(r"\d{1,20}", str(chat)):
+            _remove_find_job(chat)
+            continue
+        if not _is_authorized_chat(chat):
+            _remove_find_job(chat, job.get("token"))
+            continue
+        _start_find_thread(bot, chat, job.get("token"), False)
+        n += 1
+    if n:
+        log("查找：继续上一轮未完成的查找任务 %d 个" % n)
+
+
+def finish_find_jobs(timeout):
+    """本轮结束：通知查找线程暂停，等它们保存进度。"""
+    FIND_STOP.set()
+    end = time.monotonic() + max(0.0, timeout)
+    with FIND_JOBS_LOCK:
+        ts = list(FIND_THREADS.values())
+    for t in ts:
+        t.join(max(0.0, end - time.monotonic()))
+
+
+def _cancel_active(chat):
+    with FIND_JOBS_LOCK:
+        a = FIND_ACTIVE.get(str(chat))
+        if a is not None:
+            a["ctl"].cancel.set()
+        return a
 
 def authorized(upd, chat_id):
     msg = upd.get("message") if isinstance(upd, dict) else None
@@ -1519,9 +2093,9 @@ class Bot:
             tg_send_text_kb(self.tg, chat, "⚠️ 读取最近邮件时出错，请稍后再试。")
 
     def reply_find(self, chat, keyword):
-        """v16：在该用户当前选择的邮箱里，最近 FIND_SCAN_LIMIT 封（最新在前）中查找关键词，
-        匹配的邮件（最多 FIND_MAX_RESULTS 封）按「最近5封」相同的格式只发给该用户。
-        日志只记录数量，不记录关键词、邮件内容或用户。"""
+        """v17：全信箱查找。建立（或替换）该用户的查找任务，在后台线程里扫描，
+        这样同一个用户随后发的 /stopfind 不会被扫描挡住。日志只记录数量。"""
+        chat = str(chat)
         if not keyword:
             tg_send_text_kb(self.tg, chat, FIND_USAGE)
             return
@@ -1529,88 +2103,73 @@ class Bot:
             tg_send_text_kb(self.tg, chat, "关键词太长了，请缩短后再试。\n" + FIND_USAGE)
             return
         account = selected_account_for(prepare_accounts_state(load_state()), chat)
-        addr = account[0]
-        key = account_key(addr)
-        sess = session_for(account)
-        wait = env_int("REQUEST_WAIT_SECONDS", 45, 1)
+        key = account_key(account[0])
+        with FIND_JOBS_LOCK:
+            _FIND_GEN["n"] += 1
+            token = "%d-%d" % (time.time_ns(), _FIND_GEN["n"])
+            job = {"mailbox_key": key, "uidvalidity": "", "keyword": keyword, "cursor_uid": None,
+                   "total": 0, "checked": 0, "found": 0, "started_at": time.time(), "token": token}
 
-        def _notice():
-            tg_send_text_kb(self.tg, chat, "⏳ 正在重新连接邮箱（📮 %s），连上后会自动回复你。" % addr)
+            def _put(st):
+                jobs = dict(_find_jobs(st))
+                jobs[chat] = job
+                st["find_jobs"] = jobs
+            update_state(_put)
+            _start_find_thread(self, chat, token, True)
+        log("查找：开始新的全信箱查找任务")
 
-        def _list(M):
-            return uidvalidity(M), uid_search_all(M)[-FIND_SCAN_LIMIT:][::-1]  # 最新在前
-
-        tg_send_text_kb(self.tg, chat, "🔍 正在当前邮箱（%s）最近 %d 封里查找「%s」…" % (addr, FIND_SCAN_LIMIT, keyword))
-        try:
-            ok, res = sess.run(_list, wait, _notice)
-            if not ok:
-                if res == "无法打开收件箱":
-                    tg_send_text_kb(self.tg, chat, "⚠️ 暂时无法打开收件箱，请稍后再试。")
-                else:
-                    tg_send_text_kb(self.tg, chat, "⚠️ 暂时无法读取邮箱（📮 %s）：%s。请稍后再试。" % (addr, res))
-                log("查找：读取邮箱失败")
+    def reply_stopfind(self, chat):
+        """v17：停止该用户正在进行的查找。"""
+        chat = str(chat)
+        with FIND_JOBS_LOCK:
+            job = _find_jobs(load_state()).get(chat)
+            a = FIND_ACTIVE.get(chat)
+            if not isinstance(job, dict):
+                if a is not None:
+                    a["ctl"].cancel.set()
+                tg_send_text_kb(self.tg, chat, "当前没有正在进行的查找。")
                 return
-            uv, uids = res
-            checked = 0
-            found = []      # [(uid, raw)]
-            capped = False
-            stopped = False
-            failed = False
-            for uid in uids:
-                if LANES.closed:
-                    stopped = True
-                    break
-                ok2, raw = sess.run(lambda M, u=uid: fetch_cached(M, key, uv, u), wait, _notice)
-                if not ok2:
-                    failed = True
-                    break
-                checked += 1
-                if not raw:
-                    continue
-                if mail_contains_keyword(raw, keyword):
-                    found.append((uid, raw))
-                    if len(found) >= FIND_MAX_RESULTS:
-                        capped = checked < len(uids)
-                        break
-            for i, (uid, raw) in enumerate(found, 1):
-                if LANES.closed and i > 1:
-                    stopped = True
-                    break
-                rend = get_rendered((key, uv, uid, i), lambda: render_mail(addr, i, raw, uid))
-                sent_ok, _ph = play_ops(self.tg, chat, rend)
-                if not sent_ok:
-                    break
-            n = len(found)
-            if n == 0:
-                text = "🔍 最近 %d 封里没有找到包含「%s」的邮件。" % (checked, keyword)
-            else:
-                text = "🔍 查找完成：已查 %d 封，找到 %d 封包含「%s」的邮件。" % (checked, n, keyword)
-                if capped:
-                    text += "已显示最新的 %d 封。" % FIND_MAX_RESULTS
-            if failed:
-                text += "\n⚠️ 查找中途读取邮箱出错，结果可能不完整，请稍后再试。"
-            if stopped:
-                text += "\n⚠️ 本次运行即将结束，查找提前停止，结果可能不完整。"
-            tg_send_text_kb(self.tg, chat, text)
-            self.replies += 1
-            log("查找：已查 %d 封，匹配 %d 封%s" % (checked, n, "（中途出错）" if failed else ""))
-        except Exception as e:  # noqa: BLE001
-            log("错误：查找邮件时出错（%s）" % type(e).__name__)
-            tg_send_text_kb(self.tg, chat, "⚠️ 查找时出错，请稍后再试。")
+            checked = int(job.get("checked") or 0)
+            found = int(job.get("found") or 0)
+            total = int(job.get("total") or 0)
+            if a is not None and a.get("token") == job.get("token"):
+                a["ctl"].cancel.set()
+                if a.get("checked") is not None:
+                    checked, found, total = a["checked"], a["found"], a["total"]
+            _remove_find_job(chat, job.get("token"))
+        tg_send_text_kb(self.tg, chat, "🛑 已停止查找（已查 %d / %d 封，找到 %d 封）。" % (checked, total, found))
+        self.replies += 1
+        log("查找：已停止，已查 %d 封，匹配 %d 封" % (checked, found))
 
     def show_switch(self, chat=None):
         chat = chat or self.chat_id
+        text, rows = self.switch_menu_content(chat)
+        try:
+            self.tg.call("sendMessage", {"chat_id": chat, "text": text,
+                                         "reply_markup": json.dumps({"inline_keyboard": rows}, ensure_ascii=False)})
+            self.replies += 1
+        except fr.TGError:
+            pass
+
+    def switch_menu_content(self, chat):
+        """「🔀 切换邮箱」菜单的文字和按钮（按该用户当前选择的邮箱标 ✅）。"""
         st = prepare_accounts_state(load_state())
         cur = selected_account_for(st, chat)[0]
         rows = []
         for n, (e, _c) in enumerate(ACCOUNTS, 1):
             mark = "✅ " if e == cur else ""
             rows.append([{"text": "%s%d. %s" % (mark, n, e), "callback_data": "mb:" + account_key(e)}])
+        return "🔀 请选择要查看「%s」的邮箱（当前：%s）" % (BUTTON_TEXT, cur), rows
+
+    def refresh_switch_menu(self, chat, msg):
+        """v17：用 editMessageText 同时更新原菜单消息的文字和按钮。点的就是当前邮箱（内容没变）时忽略错误。"""
+        mid = (msg or {}).get("message_id")
+        if not isinstance(mid, int):
+            return
+        text, rows = self.switch_menu_content(chat)
         try:
-            self.tg.call("sendMessage", {"chat_id": chat,
-                                         "text": "🔀 请选择要查看「%s」的邮箱（当前：%s）" % (BUTTON_TEXT, cur),
-                                         "reply_markup": json.dumps({"inline_keyboard": rows}, ensure_ascii=False)})
-            self.replies += 1
+            self.tg.call("editMessageText", {"chat_id": chat, "message_id": mid, "text": text,
+                                             "reply_markup": json.dumps({"inline_keyboard": rows}, ensure_ascii=False)})
         except fr.TGError:
             pass
 
@@ -1828,6 +2387,8 @@ class Bot:
             return
         if kind == "find":
             self.reply_find(uid, find_keyword(msg.get("text")))
+        elif kind == "stopfind":
+            self.reply_stopfind(uid)
         elif kind == "users":
             if role == "owner":
                 self.show_users()
@@ -1886,6 +2447,9 @@ class Bot:
         if text:
             tg_send_text_kb(self.tg, uid, text)
             self.replies += 1
+            # v17：切换成功后，把原来的「切换邮箱」菜单就地更新：文字里的「当前：」和新邮箱的 ✅ 立即跟着变
+            if text.startswith("✅ 已切换到："):
+                self.refresh_switch_menu(uid, msg)
 
 
 def advance(state, updates):
@@ -2129,6 +2693,10 @@ def main_loop():
         session_for(acct)
     keeper = threading.Thread(target=keeper_loop, args=(stop, keepalive), name="keeper", daemon=True)
     keeper.start()
+    try:
+        resume_find_jobs(bot)
+    except Exception as e:  # noqa: BLE001
+        log("提示：恢复查找任务出错（%s）" % type(e).__name__)
 
     def checker():
         st = state
@@ -2181,6 +2749,7 @@ def main_loop():
         end = time.monotonic() + drain_seconds
         chk.join(max(0.0, end - time.monotonic()))
         left = LANES.drain(max(0.0, end - time.monotonic()))
+        finish_find_jobs(max(0.0, end - time.monotonic()))
         if left or chk.is_alive():
             log("提示：收尾时还有 %d 项没做完（超过 %d 秒），已放弃" % (left + (1 if chk.is_alive() else 0), drain_seconds))
         for s in list(SESSIONS.values()):
