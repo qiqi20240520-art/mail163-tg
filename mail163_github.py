@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 import collections
+import gc
 import io
 import queue
 from datetime import datetime, timedelta, timezone
@@ -771,7 +772,7 @@ def _find_body_texts(msg):
 
 
 def _find_pdf_texts(msg):
-    """PDF 附件里的文字（复用付款方检查用的 pdf_texts：pdftotext，必要时 OCR）。"""
+    """PDF 附件里的文字（只用 pdftotext 取文字层；v18：扫描时不做 OCR、不渲染页面）。"""
     out = []
     tess = lang = None
     for fn, payload in extract_attachments(msg):
@@ -783,7 +784,7 @@ def _find_pdf_texts(msg):
         try:
             with os.fdopen(fd, "wb") as f:
                 f.write(payload)
-            texts, _err = pdf_texts(path, tess, lang)
+            texts, _err = pdf_texts(path, None, None, allow_ocr=False)
             out.extend(texts)
         except Exception:
             pass
@@ -838,12 +839,50 @@ def mail_contains_keyword(raw, keyword):
 # 进度按用户保存在状态文件 find_jobs 里：只记邮箱编号、UIDVALIDITY、关键词、cursor_uid（目前查到的最小 UID）、
 # 总数、已查数、找到数、任务编号。本轮结束前暂停并保存，下一轮启动时自动接着往下查。
 
-FIND_BATCH = 50
+FIND_BATCH = 20            # v18：小批量，单次回应大小有上限
+FIND_PAUSE_MARGIN = 25.0   # v18：本轮结束前至少留 25 秒给保存进度和接力
+FIND_PROGRESS_EVERY = 50   # v18：每查 50 封
+FIND_PROGRESS_SECONDS = 20.0  # 或每 20 秒，更新一次进度消息
+RUN_DEADLINE = {"t": None}  # 本轮结束时刻（time.monotonic）
 FIND_JOBS_LOCK = threading.RLock()
 FIND_ACTIVE = {}        # chat -> {"token", "cancel": Event, "gen", "checked", "found", "total"}
 FIND_THREADS = {}       # chat -> Thread
 FIND_STOP = threading.Event()
 _FIND_GEN = {"n": 0}
+
+
+def _find_send_progress(tg, chat, text):
+    """发送开始扫描的消息，返回 message_id（失败返回 None）。"""
+    try:
+        data = with_keyboard({"chat_id": chat, "text": text})
+        res = tg.call("sendMessage", data)
+        if isinstance(res, dict) and res.get("message_id") is not None:
+            return res.get("message_id")
+    except Exception:
+        pass
+    return None
+
+
+def _find_time_up():
+    """v18：本轮该收尾了（主循环结束，或距离结束不足 FIND_PAUSE_MARGIN 秒）。"""
+    if FIND_STOP.is_set():
+        return True
+    d = RUN_DEADLINE.get("t")
+    return d is not None and (d - time.monotonic()) <= _find_margin()
+
+
+def _find_margin():
+    rs = RUN_DEADLINE.get("secs") or 270
+    return FIND_PAUSE_MARGIN if rs >= 120 else max(2.0, rs * 0.2)
+
+
+def _find_wait(wait):
+    """v18：查找任务等待邮箱的时间不超过距离暂停点的剩余时间，避免拖过本轮结束。"""
+    d = RUN_DEADLINE.get("t")
+    if d is None:
+        return wait
+    left = d - time.monotonic() - _find_margin()
+    return max(1.0, min(float(wait), left))
 
 
 def _find_jobs(st):
@@ -905,7 +944,11 @@ def _bs_parse(s):
         if ch == "(":
             pos[0] += 1
             out = []
+            guard = 0
             while True:
+                guard += 1
+                if guard > len(s) + 2:
+                    raise ValueError
                 while pos[0] < len(s) and s[pos[0]] == " ":
                     pos[0] += 1
                 if pos[0] >= len(s):
@@ -927,7 +970,12 @@ def _bs_parse(s):
         if ch == "{":  # 字面量形式的字符串
             j = s.find("}", pos[0])
             n = int(s[pos[0] + 1:j])
-            k = s.find("\n", j) + 1
+            nl = s.find("\n", j)
+            if nl < 0 or n < 0:
+                raise ValueError  # v18：字面量被截断（内容在另一个片段里），不能跳转，否则可能倒退造成死循环
+            k = nl + 1
+            if k + n > len(s):
+                raise ValueError
             pos[0] = k + n
             return s[k:k + n]
         j = pos[0]
@@ -1039,15 +1087,56 @@ def _fetch_items(data):
     return out
 
 
-def find_fetch_screening(M, uids):
-    """一批 UID 的筛选信息：{uid: {"bs": str, "size": int, "hdr": bytes}}。只读。"""
-    uidset = ",".join(str(u) for u in uids)
-    typ, data = M.uid("FETCH", uidset, "(UID RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (SUBJECT FROM)])")
+def _bs_quote_literal(lit):
+    """把 BODYSTRUCTURE 里以字面量形式返回的字符串还原成带引号的字符串。"""
+    t = lit.decode("utf-8", "replace").replace("\r", " ").replace("\n", " ")
+    t = t.replace("\\", "\\\\").replace('"', '\\"')
+    return '"' + t + '"'
+
+
+def _assemble_screening(data):
+    """v18：imaplib 遇到字面量会把一封邮件的 FETCH 回应拆成多个片段：
+        (描述…{n}, 字面量内容), (后续描述, 字面量), …, b')'
+    163 对中文附件名可能使用字面量。v17 只取了第一个片段，BODYSTRUCTURE 被截断在 {n}，
+    解析时可能倒退并陷入死循环、内存不断增长直到进程被系统杀掉。
+    这里把同一封邮件的所有片段拼回完整的 BODYSTRUCTURE，并区分 BODYSTRUCTURE 里的字面量
+    和最后的主题/寄件人字面量。返回 {uid: {"bs": str, "size": int, "hdr": bytes}}。"""
+    groups = []
+    cur = None
+    for p in data or []:
+        if isinstance(p, tuple):
+            desc = p[0] or b""
+            lit = p[1] if isinstance(p[1], bytes) else b""
+        elif isinstance(p, bytes):
+            desc, lit = p, None
+        else:
+            continue
+        starts_new = re.match(rb"\s*\*?\s*\d+\s+(\(|FETCH)", desc) is not None
+        if cur is None or (starts_new and cur and any(True for _ in cur)):
+            # 新的一封邮件：描述以序号开头，且当前组已经结束（上一段以 ) 结尾或刚开始）
+            if cur is None or _group_closed(cur):
+                cur = []
+                groups.append(cur)
+        cur.append((desc, lit))
     res = {}
-    if typ != "OK":
-        raise imaplib.IMAP4.error("fetch screening")
-    for desc, lit in _fetch_items(data):
-        text = desc.decode("utf-8", "replace")
+    for g in groups:
+        pieces = []
+        hdr = b""
+        for desc, lit in g:
+            d = desc.decode("latin-1")
+            pieces.append(d)
+            if lit is None:
+                continue
+            tail = d.rstrip()
+            is_header = re.search(r"HEADER(\.FIELDS[^\]]*)?\]\s*\{\d+\+?\}$", tail, re.I) is not None
+            if is_header:
+                hdr = lit
+                continue
+            m = re.search(r"\{\d+\+?\}\s*$", pieces[-1])
+            if m:
+                pieces[-1] = pieces[-1][:m.start()]
+            pieces.append(_bs_quote_literal(lit))
+        text = "".join(pieces)
         m = re.search(r"UID (\d+)", text)
         if not m:
             continue
@@ -1058,10 +1147,31 @@ def find_fetch_screening(M, uids):
             ent["size"] = int(sm.group(1))
         k = text.upper().find("BODYSTRUCTURE ")
         if k >= 0:
-            ent["bs"] = text[k + len("BODYSTRUCTURE "):]
-        if lit is not None and "HEADER" in text.upper():
-            ent["hdr"] = lit
+            bs = text[k + len("BODYSTRUCTURE "):]
+            hm = re.search(r"\sBODY\[(HEADER|HEADER\.FIELDS)", bs, re.I)
+            if hm:
+                bs = bs[:hm.start()]
+            ent["bs"] = bs.strip()
+        if hdr:
+            ent["hdr"] = hdr
     return res
+
+
+def _group_closed(cur):
+    desc, lit = cur[-1]
+    return lit is None and desc.strip() in (b")", b"")
+
+
+def find_fetch_screening(M, uids):
+    """一批 UID 的筛选信息：{uid: {"bs": str, "size": int, "hdr": bytes}}。只读。"""
+    uidset = ",".join(str(u) for u in uids)
+    typ, data = M.uid("FETCH", uidset, "(UID RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (SUBJECT FROM)])")
+    if typ != "OK":
+        raise imaplib.IMAP4.error("fetch screening")
+    try:
+        return _assemble_screening(data)
+    finally:
+        del data
 
 
 def find_fetch_sections(M, uid, sections):
@@ -1189,10 +1299,10 @@ def _find_worker_inner(bot, chat, ctl, announce):
     def _list(M):
         return uidvalidity(M), uid_search_all(M)
 
-    ok, res = sess.run(_list, wait, _notice)
+    ok, res = sess.run(_list, _find_wait(wait), _notice)
     job = dict(job)
     if not ok:
-        if FIND_STOP.is_set():
+        if _find_time_up():
             return
         tg_send_text_kb(tg, chat, "⚠️ 暂时无法读取邮箱（📮 %s），查找会在下一轮接力时自动重试。" % addr)
         log("查找：读取邮箱失败，留待下一轮")
@@ -1216,9 +1326,31 @@ def _find_worker_inner(bot, chat, ctl, announce):
         a = FIND_ACTIVE.get(chat)
         if a is not None and a.get("token") == ctl.token:
             a.update({"checked": checked, "found": found, "total": total})
+    progress_mid = job.get("progress_mid")
     if announce and not ctl.cancelled():
-        tg_send_text_kb(tg, chat, "🔍 开始扫描当前邮箱（%s）全部 %d 封邮件，查找「%s」…（中途可发 /stopfind 停止）"
-                        % (addr, total, keyword))
+        progress_mid = _find_send_progress(tg, chat, "🔍 开始扫描当前邮箱（%s）全部 %d 封邮件，查找「%s」…（中途可发 /stopfind 停止）"
+                                           % (addr, total, keyword))
+        if progress_mid is not None:
+            job["progress_mid"] = progress_mid
+            _save_find_job(chat, ctl.token, job)
+    prog = {"checked": checked, "t": time.monotonic()}
+
+    def _progress(force=False):
+        """v18：定期更新开始扫描那条消息，显示实时进度。"""
+        if progress_mid is None or ctl.cancelled():
+            return
+        if not force and checked - prog["checked"] < FIND_PROGRESS_EVERY and time.monotonic() - prog["t"] < FIND_PROGRESS_SECONDS:
+            return
+        if not force and checked == prog["checked"]:
+            return
+        prog["checked"] = checked
+        prog["t"] = time.monotonic()
+        try:
+            tg.call("editMessageText", with_keyboard({
+                "chat_id": chat, "message_id": progress_mid,
+                "text": "🔍 查找「%s」：已查 %d / %d 封，找到 %d 封…（中途可发 /stopfind 停止）" % (keyword, checked, total, found)}))
+        except Exception:
+            pass
 
     hits = None
     searched = False
@@ -1239,7 +1371,7 @@ def _find_worker_inner(bot, chat, ctl, announce):
     while pos < len(todo):
         if ctl.cancelled():
             break
-        if FIND_STOP.is_set():
+        if _find_time_up():
             paused = True
             break
         if not _state_alive():
@@ -1247,11 +1379,11 @@ def _find_worker_inner(bot, chat, ctl, announce):
             break
         batch = todo[pos:pos + FIND_BATCH]
         if not searched:
-            ok_s, hs = sess.run(lambda M: find_server_search(M, keyword), wait, _notice)
+            ok_s, hs = sess.run(lambda M: find_server_search(M, keyword), _find_wait(wait), _notice)
             searched = True
             hits = hs if ok_s else None
             log("查找：服务器全文搜索%s" % ("可用" if hits is not None else "不可用，改用本地检查"))
-        ok_b, scr = sess.run(lambda M, b=batch: find_fetch_screening(M, b), wait, _notice)
+        ok_b, scr = sess.run(lambda M, b=batch: find_fetch_screening(M, b), _find_wait(wait), _notice)
         if not ok_b:
             if FIND_STOP.is_set():
                 paused = True
@@ -1264,8 +1396,8 @@ def _find_worker_inner(bot, chat, ctl, announce):
         for uid in batch:
             if ctl.cancelled():
                 break
-            if FIND_STOP.is_set() and cursor != batch_start:
-                batch_paused = True  # 本批至少查一封，避免每轮都在同一批上停住、没有进展
+            if _find_time_up():
+                batch_paused = True  # v18：提前暂停，保存进度，保证本轮正常结束
                 break
             if not _state_alive():
                 ctl.dead = True
@@ -1286,7 +1418,7 @@ def _find_worker_inner(bot, chat, ctl, announce):
                     elif hits is not None:
                         need_full = uid in hits
                     elif body_secs:
-                        ok_t, blob = sess.run(lambda M, u=uid, s=body_secs: find_fetch_sections(M, u, s), wait, _notice)
+                        ok_t, blob = sess.run(lambda M, u=uid, s=body_secs: find_fetch_sections(M, u, s), _find_wait(wait), _notice)
                         if not ok_t:
                             batch_paused = True
                             break
@@ -1295,7 +1427,7 @@ def _find_worker_inner(bot, chat, ctl, announce):
                     else:
                         need_full = True
                 if need_full and not match:
-                    ok_f, raw = sess.run(lambda M, u=uid: fetch_cached(M, key, uv, u), wait, _notice)
+                    ok_f, raw = sess.run(lambda M, u=uid: fetch_body(M, u), _find_wait(wait), _notice)
                     if not ok_f:
                         batch_paused = True
                         break
@@ -1303,7 +1435,7 @@ def _find_worker_inner(bot, chat, ctl, announce):
                         match = True
                 if match:
                     if raw is None:
-                        ok_f, raw = sess.run(lambda M, u=uid: fetch_cached(M, key, uv, u), wait, _notice)
+                        ok_f, raw = sess.run(lambda M, u=uid: fetch_body(M, u), _find_wait(wait), _notice)
                         if not ok_f:
                             batch_paused = True
                             break
@@ -1312,8 +1444,11 @@ def _find_worker_inner(bot, chat, ctl, announce):
                             ctl.dead = ctl.dead or not ctl.cancel.is_set()
                             break
                         idx += 1
-                        rend = get_rendered((key, uv, uid, idx), lambda: render_mail(addr, idx, raw, uid))
-                        play_ops(tg, chat, rend)
+                        rend = render_mail(addr, idx, raw, uid)  # v18：只对命中的邮件做完整渲染，且不放进渲染缓存
+                        try:
+                            play_ops(tg, chat, rend)
+                        finally:
+                            del rend
                         found += 1
             checked += 1
             cursor = uid
@@ -1322,6 +1457,11 @@ def _find_worker_inner(bot, chat, ctl, announce):
                 if a is not None and a.get("token") == ctl.token:
                     a.update({"checked": checked, "found": found, "total": total})
             pos += 1
+            raw = None
+            ent = None
+            _progress()
+        scr = None
+        gc.collect()
         if ctl.cancelled():
             break
         if batch_paused:
@@ -2682,6 +2822,8 @@ def main_loop():
     drain_seconds = env_int("DRAIN_SECONDS", 90, 1)
     start = time.monotonic()
     deadline = start + run_seconds
+    RUN_DEADLINE["t"] = deadline
+    RUN_DEADLINE["secs"] = run_seconds
 
     state = load_state()
     limited = LimitedTG(tg_client())
@@ -3018,7 +3160,7 @@ def _ocr_psm(tess, path, lang):
         return ""
 
 
-def pdf_texts(path, tess, lang):
+def pdf_texts(path, tess, lang, allow_ocr=True):
     """返回 (文本列表, 错误原因或 None)。文本列表按优先级：pdftotext -layout、pdftotext 原始、OCR。"""
     texts = []
     rc, out, err = _run(["pdftotext", "-layout", path, "-"])
@@ -3036,6 +3178,8 @@ def pdf_texts(path, tess, lang):
     if any(len(re.sub(r"\s+", "", t)) >= 20 for t in texts):
         return texts, None
     # 没有文字：可能是扫描件，渲染前两页后 OCR
+    if not allow_ocr:
+        return texts, None  # v18：/find 扫描时不做 OCR
     if not tess:
         return texts, "PDF 没有文字且无法识别（未安装 OCR）"
     import tempfile
