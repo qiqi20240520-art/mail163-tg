@@ -5,7 +5,9 @@
 只读：EXAMINE（readonly SELECT）+ BODY.PEEK[]，不修改、不删除、不标记已读。
 公开日志里只输出数量和通用错误类别，不输出寄件人、主题、识别文字、邮箱地址、Token 或 Chat ID。
 所有配置来自环境变量（仓库 Secrets / Variables），没有任何交互输入。
-v13：多人使用——管理员（TG_CHAT_ID）审核同意后，其他人才能使用；未授权的人收不到任何邮件内容。"""
+v13：多人使用——管理员（TG_CHAT_ID）审核同意后，其他人才能使用；未授权的人收不到任何邮件内容。
+v15：官方验证只认准 service@mail.alipay.com。
+v14：互不干扰、同步发送——每个人一条独立线路同时处理；每个邮箱保持一条常驻 IMAP 连接（断线自动重连）。"""
 import email
 import imaplib
 import json
@@ -16,14 +18,108 @@ import socket
 import ssl
 import sys
 import tempfile
+import threading
 import time
+import collections
+import io
+import queue
 from datetime import datetime, timedelta, timezone
+from concurrent.futures import Future
 from email.utils import parsedate_to_datetime
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fetch_recent as fr  # noqa: E402  复用 v7 的解码、官方验证、OCR、Telegram 发送代码
 
 STATE_DIR = os.environ.get("STATE_DIR", ".state")
+
+
+# ---------------- v15：官方验证只认准 service@mail.alipay.com ----------------
+# fetch_recent.py 不改；这里在它的判断结果上收紧：
+# 「官方」必须是唯一一个 From 地址，且去掉首尾空白、不分大小写后正好等于 service@mail.alipay.com，
+# 并且 DKIM 验证通过、签名域名与发件域名一致（沿用 fetch_recent 的 DKIM 判断）。
+OFFICIAL_SENDER_ADDR = "service@mail.alipay.com"
+_FR_JUDGE_SENDER = fr.judge_sender
+_FR_SHORT_REASON = fr.short_reason
+
+
+def _v15_from_addresses(msg):
+    """返回所有 From 头里解析出的地址（原样，未转小写）。"""
+    from email.utils import getaddresses
+    vals = [str(v) for v in (msg.get_all("From") or [])]
+    return [a for _n, a in getaddresses(vals)], len(vals)
+
+
+def _v15_is_exact_official(msg):
+    try:
+        addrs, n_headers = _v15_from_addresses(msg)
+        if n_headers != 1 or len(addrs) != 1:
+            return False
+        return addrs[0].strip().lower() == OFFICIAL_SENDER_ADDR
+    except Exception:
+        return False
+
+
+def _v15_alipay_related(msg):
+    """发件地址里有 alipay 字样的域名（含仿冒域名），或显示名/主题自称支付宝。"""
+    try:
+        addrs, _n = _v15_from_addresses(msg)
+        for a in addrs:
+            dom = a.rsplit("@", 1)[1].strip().strip(">").lower() if "@" in a else ""
+            if "alipay" in dom:
+                return True
+        name, _addr, _dom = fr.from_parts(msg)
+        subj = fr.dec(msg.get("Subject"))
+        return any(w in (name or "").lower() or w in (subj or "").lower() for w in fr.ALIPAY_CLAIM_WORDS)
+    except Exception:
+        return False
+
+
+def judge_sender(msg, raw, dnsfunc=None):
+    verdict, detail = _FR_JUDGE_SENDER(msg, raw, dnsfunc=dnsfunc)
+    if _v15_is_exact_official(msg):
+        return verdict, detail
+    if verdict == "官方" or (verdict == "未验证" and _v15_alipay_related(msg)
+                            and not detail.startswith("说明：验证过程出错")):
+        try:
+            addrs, n_headers = _v15_from_addresses(msg)
+            multi = n_headers > 1 or len(addrs) > 1
+        except Exception:
+            multi = False
+        if multi:
+            why = "发件人不止一个地址，不是唯一的官方邮箱 " + OFFICIAL_SENDER_ADDR
+        else:
+            why = "发件人不是官方邮箱 " + OFFICIAL_SENDER_ADDR
+        if "说明：" in detail:
+            old = detail.split("说明：", 1)[1].strip()
+            if old and old != "非支付宝相关发件人":
+                why += "；" + old
+            detail = detail.split("说明：", 1)[0].rstrip(" |") + " | 说明：" + why
+        else:
+            detail = detail + " | 说明：" + why
+        verdict = "可疑"
+    elif verdict == "可疑":
+        try:
+            addrs, n_headers = _v15_from_addresses(msg)
+            multi = n_headers > 1 or len(addrs) > 1
+        except Exception:
+            multi = False
+        extra = ("发件人不止一个地址，不是唯一的官方邮箱 " if multi else "发件人不是官方邮箱 ") + OFFICIAL_SENDER_ADDR
+        if "说明：" in detail:
+            head, old = detail.split("说明：", 1)
+            detail = head + "说明：" + extra + "；" + old.strip()
+        else:
+            detail = detail + " | 说明：" + extra
+    return verdict, detail
+
+
+def short_reason(verdict, vdetail):
+    if verdict == "官方" and "说明：" not in vdetail:
+        return "发件人 " + OFFICIAL_SENDER_ADDR + " 为官方邮箱，DKIM 验证通过"
+    return _FR_SHORT_REASON(verdict, vdetail)
+
+
+fr.judge_sender = judge_sender
+fr.short_reason = short_reason
 STATE_FILE = os.path.join(STATE_DIR, "state.json")
 ALERT_INTERVAL = 6 * 3600
 KEEP_SENT = 500
@@ -65,12 +161,81 @@ def load_state():
         return None
 
 
+STATE_LOCK = threading.RLock()
+
+
 def save_state(st):
-    os.makedirs(STATE_DIR, exist_ok=True)
-    tmp = STATE_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(st, f, ensure_ascii=False)
-    os.replace(tmp, STATE_FILE)
+    """原子写入状态文件；所有线程共用一把锁，临时文件名按线程区分，避免互相覆盖。"""
+    with STATE_LOCK:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        tmp = "%s.%d.tmp" % (STATE_FILE, threading.get_ident())
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(st, f, ensure_ascii=False)
+        os.replace(tmp, STATE_FILE)
+
+
+def update_state(fn):
+    """在锁内「读取最新状态 → 修改 → 保存」，保证多个线程同时改状态时互不覆盖。"""
+    with STATE_LOCK:
+        st = load_state() or {}
+        fn(st)
+        save_state(st)
+        return st
+
+
+LEGACY_KEYS = ("uidvalidity", "last_uid", "sent", "last_alert")
+
+
+def save_checker_state(state):
+    """邮件检查线程保存进度：只写入它自己负责的 accounts（及旧版迁移），
+    其他内容（offset、授权名单、各人选择的邮箱）一律以磁盘上最新的为准。"""
+    with STATE_LOCK:
+        disk = load_state() or {}
+        disk["accounts"] = state.get("accounts", {})
+        for k in LEGACY_KEYS:
+            if k not in state:
+                disk.pop(k, None)
+        save_state(disk)
+
+
+class _TLDict:
+    """每个线程各有一份的 dict（用来替代原来的全局变量，多个线程同时处理邮件时互不干扰）。"""
+
+    def __init__(self, defaults=None):
+        self._defaults = dict(defaults or {})
+        self._local = threading.local()
+
+    @property
+    def _m(self):
+        m = getattr(self._local, "m", None)
+        if m is None:
+            m = dict(self._defaults)
+            self._local.m = m
+        return m
+
+    def get(self, k, d=None):
+        return self._m.get(k, d)
+
+    def __getitem__(self, k):
+        return self._m[k]
+
+    def __setitem__(self, k, v):
+        self._m[k] = v
+
+    def __contains__(self, k):
+        return k in self._m
+
+    def __iter__(self):
+        return iter(list(self._m))
+
+    def pop(self, k, *d):
+        return self._m.pop(k, *d)
+
+    def clear(self):
+        self._m.clear()
+
+    def items(self):
+        return list(self._m.items())
 
 
 def lookback_minutes():
@@ -194,8 +359,8 @@ def fetch_meta(M, uid):
     return dt
 
 
-INTERNALDATES = {}
-SEEN = {}  # uid -> 是否已读（有 \Seen 标记）
+INTERNALDATES = _TLDict()
+SEEN = _TLDict()  # uid -> 是否已读（有 \Seen 标记）
 
 
 def fetch_body(M, uid):
@@ -512,6 +677,9 @@ def send_recent_mail(tg, chat_id, idx, raw, img_dir, tess, lang, uid=None):
     # v12：不再发送列表行图片，邮件文字作为普通文字消息发送（保留原文字格式、加粗和拆分）
     if not tg_send_text_kb(tg, chat_id, text):
         return False, 0, verdict
+    _mark = getattr(tg, "mark_head_done", None)  # v14：录制时标记「正文」已结束（之后的失败不影响整封邮件的成败）
+    if _mark:
+        _mark()
     # 不再发送正文截图，正文中的内嵌图片照常单独发送
     inline_parts = []
     inline_ids = set(id(p) for p in inline_parts)
@@ -632,57 +800,52 @@ def display_name_of(frm):
     return name or "(无名称)"
 
 
-class GuardTG:
-    """出站保险：只允许发给管理员和已授权用户（读取磁盘上最新名单）；
-    给申请人的状态消息要用 allow() 临时放行。"""
+# ---------------- v14：互不干扰、同步发送、在线保持 ----------------
+# 1) 每个用户一条「车道」（单独线程 + 队列）：同一个人的消息、按钮请求按顺序处理，不同的人同时进行，谁也不等谁。
+# 2) 新邮件只渲染一次（OCR、验证、PDF 付款方只做一次），然后同时发给所有人，每个人内部顺序不变。
+# 3) 每个邮箱只保持一条已登录的 IMAP 连接（只读 EXAMINE / BODY.PEEK），所有检查和请求共用，用锁保护；
+#    定时 NOOP 保活，断线立即重连并持续重试（2、5、10、20、30 秒递增）。
+# 4) 邮件内容按（邮箱、UIDVALIDITY、UID）缓存，多人同时点「最近5封」只读取一次。
+# 5) Telegram 全局限速（默认每秒 28 条）；遇到 429 只让当事人那条线等待 retry_after，其他人不受影响。
 
-    def __init__(self, tg):
+TG_RATE = 28.0
+MAX_429_WAIT = 30          # 单次 429 要求等待超过这个秒数就不等了，按发送失败处理
+MAX_429_RETRIES = 4
+RECONNECT_BACKOFF = (2, 5, 10, 20, 30)
+AUTH_RETRY_SECONDS = 60    # 授权码错误不要频繁重试，避免被 163 锁定
+_CONN_ERRORS = (imaplib.IMAP4.abort, OSError, EOFError)
+
+
+def _env_float(name, default):
+    try:
+        v = float((os.environ.get(name) or "").strip())
+        return v if v > 0 else default
+    except ValueError:
+        return default
+
+
+class LimitedTG:
+    """最底层的 Telegram 调用：全局限速 + 429 处理（只让当事线程等待）。getUpdates 不受限。"""
+
+    PASS = ("getUpdates",)
+
+    def __init__(self, tg, rate=None):
         self.tg = tg
-        self._extra = set()
-        self.blocked = 0
+        self.interval = 1.0 / max(1.0, rate or _env_float("TG_RATE_PER_SEC", TG_RATE))
+        self._lock = threading.Lock()
+        self._next = 0.0
+        self.retries_429 = 0
 
     def __getattr__(self, name):
         return getattr(self.tg, name)
 
-    def allow(self, uid):
-        guard = self
-
-        class _Ctx:
-            def __enter__(self_inner):
-                guard._extra.add(str(uid))
-
-            def __exit__(self_inner, *a):
-                guard._extra.discard(str(uid))
-                return False
-        return _Ctx()
-
-    def allowed(self):
-        ids = set([owner_id()])
-        ids.update(authorized_ids(load_state()))
-        ids.update(self._extra)
-        return ids
-
-    def call(self, method, data=None, files=None, timeout=60):
-        if isinstance(data, dict) and "chat_id" in data:
-            if str(data["chat_id"]) not in self.allowed():
-                self.blocked += 1
-                raise fr.TGError("发送对象未授权")
-        return self.tg.call(method, data, files=files, timeout=timeout)
-
-
-class FanoutTG:
-    """把「发给管理员」的每一次发送，同样发给所有已授权用户。
-    管理员发送失败会照常报错（该封邮件下次重试）；其他人发送失败只计数，不影响别人。"""
-
-    METHODS = ("sendMessage", "sendPhoto", "sendDocument")
-
-    def __init__(self, tg, ids):
-        self.tg = tg
-        self.ids = list(ids)
-        self.failed = 0
-
-    def __getattr__(self, name):
-        return getattr(self.tg, name)
+    def _slot(self):
+        with self._lock:
+            now = time.monotonic()
+            t = max(now, self._next)
+            self._next = t + self.interval
+        if t > now:
+            time.sleep(t - now)
 
     @staticmethod
     def _rewind(files):
@@ -693,28 +856,475 @@ class FanoutTG:
             except Exception:
                 pass
 
+    @staticmethod
+    def _retry_after(e):
+        m = re.search(r"retry after (\d+)", str(e), re.I)
+        return int(m.group(1)) if m else 1
+
     def call(self, method, data=None, files=None, timeout=60):
-        if (method not in self.METHODS or not isinstance(data, dict) or not self.ids
-                or str(data.get("chat_id")) != self.ids[0]):
+        if method in self.PASS:
             return self.tg.call(method, data, files=files, timeout=timeout)
-        result = None
-        owner_err = None
-        for i, cid in enumerate(self.ids):
-            d = dict(data)
-            d["chat_id"] = cid
+        attempt = 0
+        while True:
+            self._slot()
             self._rewind(files)
             try:
-                r = self.tg.call(method, d, files=files, timeout=timeout)
-                if i == 0:
-                    result = r
-            except Exception as e:
-                if i == 0:
-                    owner_err = e
-                else:
-                    self.failed += 1
-        if owner_err is not None:
-            raise owner_err
-        return result
+                return self.tg.call(method, data, files=files, timeout=timeout)
+            except fr.TGError as e:
+                if e.code != 429 or attempt >= MAX_429_RETRIES:
+                    raise
+                wait = self._retry_after(e)
+                if wait > MAX_429_WAIT:
+                    raise
+                attempt += 1
+                with self._lock:
+                    self.retries_429 += 1
+                time.sleep(wait + 0.2)  # 只有当前这条线在等，其他人照常发送
+
+
+class GuardTG:
+    """出站保险：只允许发给管理员和已授权用户（读取磁盘上最新名单）；
+    给申请人的状态消息要用 allow() 临时放行。"""
+
+    def __init__(self, tg):
+        self.tg = tg
+        self._extra = {}
+        self._extra_lock = threading.Lock()
+        self.blocked = 0
+
+    def __getattr__(self, name):
+        return getattr(self.tg, name)
+
+    def allow(self, uid):
+        guard = self
+        uid = str(uid)
+
+        class _Ctx:
+            def __enter__(self_inner):
+                with guard._extra_lock:
+                    guard._extra[uid] = guard._extra.get(uid, 0) + 1
+
+            def __exit__(self_inner, *a):
+                with guard._extra_lock:
+                    n = guard._extra.get(uid, 0) - 1
+                    if n <= 0:
+                        guard._extra.pop(uid, None)
+                    else:
+                        guard._extra[uid] = n
+                return False
+        return _Ctx()
+
+    def allowed(self):
+        ids = set([owner_id()])
+        ids.update(authorized_ids(load_state()))
+        with self._extra_lock:
+            ids.update(self._extra)
+        return ids
+
+    def call(self, method, data=None, files=None, timeout=60):
+        if isinstance(data, dict) and "chat_id" in data:
+            if str(data["chat_id"]) not in self.allowed():
+                self.blocked += 1
+                raise fr.TGError("发送对象未授权")
+        return self.tg.call(method, data, files=files, timeout=timeout)
+
+
+class RecordingTG:
+    """把一封邮件要发出的所有消息（文字、图片、附件）先录下来，之后可以同时发给很多人。"""
+
+    METHODS = ("sendMessage", "sendPhoto", "sendDocument")
+
+    def __init__(self):
+        self.ops = []
+        self._head_open = True
+
+    def mark_head_done(self):
+        self._head_open = False
+
+    def call(self, method, data=None, files=None, timeout=60):
+        if method not in self.METHODS or not isinstance(data, dict):
+            raise fr.TGError("录制只支持发送类调用")
+        fl = {}
+        for k, v in (files or {}).items():
+            name, fobj = v[0], v[1]
+            try:
+                fobj.seek(0)
+            except Exception:
+                pass
+            fl[k] = (name, fobj.read())
+        d = {k: v for k, v in data.items() if k != "chat_id"}
+        self.ops.append({"method": method, "data": d, "files": fl, "timeout": timeout, "head": self._head_open})
+        return {}
+
+
+class Rendered:
+    def __init__(self, ops, verdict, img_count, att_count, payer):
+        self.ops = ops
+        self.verdict = verdict
+        self.img_count = img_count
+        self.att_count = att_count
+        self.payer = payer
+        self.size = sum(len(b) for op in ops for (_n, b) in op["files"].values()) + 1024
+
+
+def play_ops(tg, chat, rend):
+    """把录好的一封邮件按原顺序发给一个人。返回 (邮件正文是否发送成功, 成功发出的图片数)。
+    正文发送失败就停止（和 v13 一样）；图片/附件失败不影响后面的。"""
+    photos = 0
+    for op in rend.ops:
+        d = {"chat_id": chat}
+        d.update(op["data"])
+        files = {k: (n, io.BytesIO(b)) for k, (n, b) in op["files"].items()} or None
+        try:
+            tg.call(op["method"], d, files=files, timeout=op["timeout"])
+        except fr.TGError:
+            if op["head"]:
+                return False, photos
+            if op["method"] == "sendDocument":
+                tg_send_text_kb(tg, chat, "📎 附件发送失败。")
+            continue
+        if op["method"] == "sendPhoto":
+            photos += 1
+    return True, photos
+
+
+# ----- 缓存 -----
+RENDER_CACHE = collections.OrderedDict()
+RENDER_LOCK = threading.Lock()
+_KEY_LOCKS = {}
+RENDER_MAX_BYTES = 150 * 1024 * 1024
+RENDER_MAX_ENTRIES = 80
+MAIL_CACHE = collections.OrderedDict()
+MAIL_LOCK = threading.Lock()
+MAIL_MAX_BYTES = 150 * 1024 * 1024
+MAIL_MAX_ENTRIES = 100
+STATS = {"others_failed": 0, "renders": 0, "fetches": 0}
+STATS_LOCK = threading.Lock()
+
+
+def stat_add(k, n=1):
+    with STATS_LOCK:
+        STATS[k] = STATS.get(k, 0) + n
+
+
+def _evict(cache, max_entries, max_bytes, size_of):
+    total = sum(size_of(v) for v in cache.values())
+    while cache and (len(cache) > max_entries or total > max_bytes):
+        _k, v = cache.popitem(last=False)
+        total -= size_of(v)
+
+
+def get_rendered(ckey, make):
+    """同一封邮件（同样的序号）只渲染一次，其他人直接用。"""
+    with RENDER_LOCK:
+        r = RENDER_CACHE.get(ckey)
+        if r is not None:
+            RENDER_CACHE.move_to_end(ckey)
+            return r
+        kl = _KEY_LOCKS.setdefault(ckey, threading.Lock())
+    with kl:
+        with RENDER_LOCK:
+            r = RENDER_CACHE.get(ckey)
+        if r is not None:
+            return r
+        r = make()
+        with RENDER_LOCK:
+            RENDER_CACHE[ckey] = r
+            _evict(RENDER_CACHE, RENDER_MAX_ENTRIES, RENDER_MAX_BYTES, lambda x: x.size)
+            _KEY_LOCKS.pop(ckey, None)
+        stat_add("renders")
+        return r
+
+
+def fetch_cached(M, key, uv, uid):
+    """读取一封邮件原文（BODY.PEEK[]）；同一封邮件在本次运行里只向 163 读取一次。"""
+    ck = (key, uv, int(uid))
+    with MAIL_LOCK:
+        hit = MAIL_CACHE.get(ck)
+        if hit is not None:
+            MAIL_CACHE.move_to_end(ck)
+    if hit is not None:
+        raw, idate, seen = hit
+        if idate is not None:
+            INTERNALDATES[int(uid)] = idate
+        if seen is not None:
+            SEEN[int(uid)] = seen
+        return raw
+    raw = fetch_body(M, uid)
+    stat_add("fetches")
+    if raw:
+        with MAIL_LOCK:
+            MAIL_CACHE[ck] = (raw, INTERNALDATES.get(int(uid)), SEEN.get(int(uid)))
+            _evict(MAIL_CACHE, MAIL_MAX_ENTRIES, MAIL_MAX_BYTES, lambda v: len(v[0]))
+    return raw
+
+
+_OCR = {}
+_OCR_LOCK = threading.Lock()
+
+
+def ocr_conf():
+    with _OCR_LOCK:
+        if "v" not in _OCR:
+            tess = fr.find_tesseract()
+            lang = "chi_sim+eng"
+            if tess:
+                langs = fr.tesseract_langs(tess)
+                keep = [l for l in lang.split("+") if not langs or l in langs]
+                lang = "+".join(keep) or "eng"
+            _OCR["v"] = (tess, lang)
+        return _OCR["v"]
+
+
+def render_mail(label, idx, raw, uid):
+    """渲染一封邮件：返回 Rendered（要发的所有消息 + 统计）。只在需要时执行一次。"""
+    tess, lang = ocr_conf()
+    CURRENT["label"] = label
+    for _k in PAYER_COUNTS:
+        PAYER_COUNTS[_k] = 0
+    img_dir = tempfile.mkdtemp(prefix="mail163_")
+    rec = RecordingTG()
+    try:
+        _ok, _ph, verdict = send_recent_mail(rec, "0", idx, raw, img_dir, tess, lang, uid)
+    finally:
+        CURRENT["label"] = None
+        shutil.rmtree(img_dir, ignore_errors=True)
+    return Rendered(rec.ops, verdict, count_images(raw), count_attachments(raw),
+                    {k: PAYER_COUNTS.get(k, 0) for k in ("相符", "不符", "未读取")})
+
+
+# ----- 每个用户一条车道 -----
+class _Lane:
+    def __init__(self, n):
+        self.q = queue.Queue()
+        self.busy = False
+        self.t = threading.Thread(target=self._loop, name="lane%d" % n, daemon=True)
+        self.t.start()
+
+    def _loop(self):
+        while True:
+            item = self.q.get()
+            if item is None:
+                return
+            fut, fn = item
+            self.busy = True
+            try:
+                fut.set_result(fn())
+            except BaseException as e:  # noqa: BLE001
+                fut.set_exception(e)
+            finally:
+                self.busy = False
+
+    def pending(self):
+        return self.q.qsize() + (1 if self.busy else 0)
+
+
+class Lanes:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._lanes = {}
+        self.closed = False
+
+    def submit(self, key, fn):
+        fut = Future()
+        with self._lock:
+            if self.closed:
+                fut.set_exception(RuntimeError("closed"))
+                return fut
+            lane = self._lanes.get(key)
+            if lane is None:
+                lane = _Lane(len(self._lanes))
+                self._lanes[key] = lane
+        lane.q.put((fut, fn))
+        return fut
+
+    def count(self):
+        with self._lock:
+            return len(self._lanes)
+
+    def drain(self, timeout):
+        """等所有车道把已排队的事情做完（最多 timeout 秒）。返回没做完的数量。"""
+        with self._lock:
+            self.closed = True
+            lanes = list(self._lanes.values())
+        for ln in lanes:
+            ln.q.put(None)
+        end = time.monotonic() + timeout
+        left = 0
+        for ln in lanes:
+            ln.t.join(max(0.0, end - time.monotonic()))
+            if ln.t.is_alive():
+                left += max(1, ln.pending())
+        return left
+
+
+LANES = Lanes()
+
+
+# ----- 每个邮箱一条常驻连接 -----
+class MailSession:
+    def __init__(self, account):
+        self.account = account
+        self.key = account_key(account[0])
+        self.lock = threading.RLock()
+        self.M = None
+        self.fail_n = 0
+        self.next_attempt = 0.0
+        self.last_err = None
+        self.last_use = 0.0
+        self.logins = 0
+        self.drops = 0
+
+    def _drop_locked(self):
+        M, self.M = self.M, None
+        if M is not None:
+            try:
+                M.shutdown()
+            except Exception:
+                pass
+            self.drops += 1
+            log("提示：邮箱连接中断，正在自动重连")
+        self.fail_n = 0
+        self.next_attempt = 0.0
+
+    def _connect_locked(self):
+        """调用者必须持有 self.lock。返回 (M, 错误类别)。失败后按 2、5、10、20、30 秒递增退避。"""
+        if self.M is not None:
+            return self.M, None
+        if time.monotonic() < self.next_attempt:
+            return None, self.last_err or "无法连接邮箱服务器"
+        M, err = connect_and_login(self.account)
+        if M is not None:
+            try:
+                typ, _ = M.select("INBOX", readonly=True)
+            except Exception:
+                typ = "NO"
+            if typ != "OK":
+                try:
+                    M.logout()
+                except Exception:
+                    pass
+                M, err = None, "无法打开收件箱"
+        if M is None:
+            self.fail_n += 1
+            self.last_err = err
+            delay = AUTH_RETRY_SECONDS if err == "邮箱登录失败" else RECONNECT_BACKOFF[min(self.fail_n - 1, len(RECONNECT_BACKOFF) - 1)]
+            self.next_attempt = time.monotonic() + delay
+            return None, err
+        self.M = M
+        self.fail_n = 0
+        self.last_err = None
+        self.logins += 1
+        self.last_use = time.monotonic()
+        if self.logins > 1:
+            log("提示：邮箱已重新连接")
+        return M, None
+
+    def run(self, fn, wait, notice_cb=None, notice_after=8.0):
+        """在锁内执行 fn(M)（先 EXAMINE 收件箱，只读）。连接类错误：丢掉连接、立即重连并重试，直到 wait 秒用完。
+        返回 (True, 结果) 或 (False, 错误类别)。其他类型的错误照常抛出。"""
+        t0 = time.monotonic()
+        deadline = t0 + wait
+        err = "无法连接邮箱服务器"
+        noticed = False
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False, err
+            if not self.lock.acquire(timeout=remaining):
+                return False, "邮箱连接正忙"
+            try:
+                M, cerr = self._connect_locked()
+                if M is not None:
+                    try:
+                        typ, _ = M.select("INBOX", readonly=True)
+                        if typ != "OK":
+                            return False, "无法打开收件箱"
+                        res = fn(M)
+                        self.last_use = time.monotonic()
+                        return True, res
+                    except _CONN_ERRORS:
+                        self._drop_locked()
+                        err = "邮箱连接中断"
+                        continue
+                err = cerr or err
+                if err in ("邮箱登录失败", "无法打开收件箱"):
+                    return False, err
+            finally:
+                self.lock.release()
+            if not noticed and notice_cb is not None and time.monotonic() - t0 >= notice_after:
+                noticed = True
+                try:
+                    notice_cb()
+                except Exception:
+                    pass
+            time.sleep(min(1.0, max(0.2, self.next_attempt - time.monotonic()), max(0.0, deadline - time.monotonic())))
+
+    def maintain(self, keepalive):
+        """后台保活：断线就重连，空闲超过 keepalive 秒就发 NOOP。不阻塞正在使用连接的人。"""
+        if not self.lock.acquire(blocking=False):
+            return
+        try:
+            if self.M is None:
+                self._connect_locked()
+                return
+            if time.monotonic() - self.last_use >= keepalive:
+                try:
+                    typ, _ = self.M.noop()
+                    if typ != "OK":
+                        raise imaplib.IMAP4.abort("noop")
+                    self.last_use = time.monotonic()
+                except (imaplib.IMAP4.error,) + _CONN_ERRORS:
+                    self._drop_locked()
+                    self._connect_locked()
+        finally:
+            self.lock.release()
+
+    def close(self):
+        got = self.lock.acquire(timeout=10)
+        try:
+            M, self.M = self.M, None
+            if M is not None:
+                try:
+                    if got:
+                        M.logout()
+                    else:
+                        M.shutdown()
+                except Exception:
+                    try:
+                        M.shutdown()
+                    except Exception:
+                        pass
+        finally:
+            if got:
+                self.lock.release()
+
+
+SESSIONS = {}
+_SESS_LOCK = threading.Lock()
+
+
+def session_for(account):
+    k = account_key(account[0])
+    with _SESS_LOCK:
+        s = SESSIONS.get(k)
+        if s is None:
+            s = MailSession(account)
+            SESSIONS[k] = s
+        return s
+
+
+def keeper_loop(stop, keepalive):
+    while True:
+        with _SESS_LOCK:
+            sess = list(SESSIONS.values())
+        for s in sess:
+            try:
+                s.maintain(keepalive)
+            except Exception as e:  # noqa: BLE001
+                log("提示：邮箱保活出错（%s）" % type(e).__name__)
+        if stop.wait(1.0):
+            return
 
 
 def _strip_prefix(text):
@@ -760,66 +1370,61 @@ class Bot:
 
     def reply_recent5(self, chat=None):
         chat = chat or self.chat_id
-        self.recent_requests += 1
+        with STATS_LOCK:
+            self.recent_requests += 1
         account = selected_account_for(prepare_accounts_state(load_state()), chat)
         addr = account[0]
-        CURRENT["label"] = addr
-        SEEN.clear()
-        INTERNALDATES.clear()
-        M, err = connect_and_login(account)
-        if err:
-            CURRENT["label"] = None
-            tg_send_text_kb(self.tg, chat, "⚠️ 暂时无法读取邮箱（📮 %s）：%s。请稍后再试。" % (addr, err))
-            return
-        img_dir = tempfile.mkdtemp(prefix="mail163_recent_")
+        key = account_key(addr)
+        sess = session_for(account)
+        wait = env_int("REQUEST_WAIT_SECONDS", 45, 1)
+
+        def _notice():
+            tg_send_text_kb(self.tg, chat, "⏳ 正在重新连接邮箱（📮 %s），连上后会自动回复你。" % addr)
+
+        def _list(M):
+            return uidvalidity(M), uid_search_all(M)[-5:][::-1]  # 最新在前
+
         try:
-            typ, _ = M.select("INBOX", readonly=True)
-            if typ != "OK":
-                tg_send_text_kb(self.tg, chat, "⚠️ 暂时无法打开收件箱，请稍后再试。")
+            ok, res = sess.run(_list, wait, _notice)
+            if not ok:
+                if res == "无法打开收件箱":
+                    tg_send_text_kb(self.tg, chat, "⚠️ 暂时无法打开收件箱，请稍后再试。")
+                else:
+                    tg_send_text_kb(self.tg, chat, "⚠️ 暂时无法读取邮箱（📮 %s）：%s。请稍后再试。" % (addr, res))
                 return
-            uids = uid_search_all(M)[-5:][::-1]  # 最新在前
+            uv, uids = res
             if not uids:
                 tg_send_text_kb(self.tg, chat, "📭 📮 邮箱：%s\n收件箱里没有邮件。" % addr)
                 return
             tg_send_text_kb(self.tg, chat, "📬 最近 5 封 · 📮 邮箱：%s" % addr)
-            tess = fr.find_tesseract()
-            lang = "chi_sim+eng"
-            if tess:
-                langs = fr.tesseract_langs(tess)
-                keep = [l for l in lang.split("+") if not langs or l in langs]
-                lang = "+".join(keep) or "eng"
             counts = {"官方": 0, "可疑": 0, "未验证": 0}
-            photos = 0
             img_total = 0
             att_total = 0
-            shown = 0
-            for _k in PAYER_COUNTS:
-                PAYER_COUNTS[_k] = 0
+            payer_sum = 0
             for i, uid in enumerate(uids, 1):
-                raw = fetch_body(M, uid)
+                ok2, raw = sess.run(lambda M, u=uid: fetch_cached(M, key, uv, u), wait, _notice)
+                if not ok2:
+                    tg_send_text_kb(self.tg, chat, "⚠️ 读取最近邮件时出错，请稍后再试。")
+                    return
                 if not raw:
                     continue
-                ok, ph, v = send_recent_mail(self.tg, chat, i, raw, img_dir, tess, lang, uid)
-                if not ok:
+                rend = get_rendered((key, uv, uid, i), lambda: render_mail(addr, i, raw, uid))
+                sent_ok, _ph = play_ops(self.tg, chat, rend)
+                if not sent_ok:
                     break
-                shown += 1
-                photos += ph
-                img_total += count_images(raw)
-                att_total += count_attachments(raw)
-                counts[v] = counts.get(v, 0) + 1
+                img_total += rend.img_count
+                att_total += rend.att_count
+                payer_sum += rend.payer.get("相符", 0)
+                counts[rend.verdict] = counts.get(rend.verdict, 0) + 1
+            for _k in PAYER_COUNTS:
+                PAYER_COUNTS[_k] = 0
+            PAYER_COUNTS["相符"] = payer_sum
             tg_send_text_kb(self.tg, chat,
                             summary_text("📊 最近5封汇总", addr, counts, img_total, att_total))
             self.replies += 1
         except Exception as e:
             log("错误：回复最近邮件时出错（%s）" % type(e).__name__)
             tg_send_text_kb(self.tg, chat, "⚠️ 读取最近邮件时出错，请稍后再试。")
-        finally:
-            CURRENT["label"] = None
-            shutil.rmtree(img_dir, ignore_errors=True)
-            try:
-                M.logout()
-            except Exception:
-                pass
 
     def show_switch(self, chat=None):
         chat = chat or self.chat_id
@@ -873,22 +1478,22 @@ class Bot:
 
     def request_access(self, uid, frm):
         """陌生人第一次说话 / 按按钮：通知管理员审核（每人同时只有一条待审核申请）。"""
-        st = load_state() or {}
         now = time.time()
-        pend = st.get("pending") if isinstance(st.get("pending"), dict) else {}
-        rej = st.get("rejected") if isinstance(st.get("rejected"), dict) else {}
-        try:
-            if now - float(pend.get(uid, 0) or 0) < PENDING_TTL and uid in pend:
-                return  # 已在待审核，忽略重复
-            if uid in rej and now - float(rej.get(uid, 0) or 0) < REJECT_COOLDOWN:
-                return  # 刚被拒绝 / 踢除，冷却期内忽略
-        except (TypeError, ValueError):
-            pass
-        for k in [k for k, v in pend.items() if not isinstance(v, (int, float)) or now - float(v) >= PENDING_TTL]:
-            pend.pop(k, None)
-        if len(pend) >= MAX_PENDING:
-            log("提示：待审核申请已达上限，忽略新的申请")
-            return
+        with STATE_LOCK:
+            st = load_state() or {}
+            pend = st.get("pending") if isinstance(st.get("pending"), dict) else {}
+            rej = st.get("rejected") if isinstance(st.get("rejected"), dict) else {}
+            try:
+                if now - float(pend.get(uid, 0) or 0) < PENDING_TTL and uid in pend:
+                    return  # 已在待审核，忽略重复
+                if uid in rej and now - float(rej.get(uid, 0) or 0) < REJECT_COOLDOWN:
+                    return  # 刚被拒绝 / 踢除，冷却期内忽略
+            except (TypeError, ValueError):
+                pass
+            live = [k for k, v in pend.items() if isinstance(v, (int, float)) and now - float(v) < PENDING_TTL]
+            if len(live) >= MAX_PENDING:
+                log("提示：待审核申请已达上限，忽略新的申请")
+                return
         uname = frm.get("username")
         text = "有人申请使用：%s (%s) ID %s" % (display_name_of(frm), ("@" + str(uname)) if uname else "无用户名", uid)
         buttons = [[{"text": "✅ 同意", "callback_data": "ap:" + uid}, {"text": "❌ 拒绝", "callback_data": "rj:" + uid}]]
@@ -898,11 +1503,17 @@ class Bot:
         except fr.TGError:
             log("提示：向管理员发送审核申请失败")
             return
-        st["pending"] = pend
-        pend[uid] = now
-        rej.pop(uid, None)
-        st["rejected"] = rej
-        save_state(st)
+
+        def _mark(st):
+            pend2 = st.get("pending") if isinstance(st.get("pending"), dict) else {}
+            rej2 = st.get("rejected") if isinstance(st.get("rejected"), dict) else {}
+            for k in [k for k, v in pend2.items() if not isinstance(v, (int, float)) or now - float(v) >= PENDING_TTL]:
+                pend2.pop(k, None)
+            pend2[uid] = now
+            rej2.pop(uid, None)
+            st["pending"] = pend2
+            st["rejected"] = rej2
+        update_state(_mark)
         self._notify_user(uid, "已向管理员申请使用，请等待审核。")
         log("收到 1 个新的使用申请")
 
@@ -935,7 +1546,8 @@ class Bot:
         self.replies += 1
 
     def admin_action(self, cq, data):
-        """管理员按「同意 / 拒绝 / 踢除」。调用前已确认按键的人就是管理员本人。"""
+        """管理员按「同意 / 拒绝 / 踢除」。调用前已确认按键的人就是管理员本人。
+        改名单的部分在锁内完成，发消息（通知对方、回复管理员）在锁外进行。"""
         cqid = cq.get("id")
         msg = cq.get("message") or {}
         act, _, target = data.partition(":")
@@ -943,60 +1555,79 @@ class Bot:
             self._answer(cqid, "无效操作。")
             return
         base = _strip_prefix(msg.get("text") or "")
-        st = load_state() or {}
-        auth = st.get("authorized") if isinstance(st.get("authorized"), dict) else {}
-        pend = st.get("pending") if isinstance(st.get("pending"), dict) else {}
-        rej = st.get("rejected") if isinstance(st.get("rejected"), dict) else {}
-        usel = st.get("user_selected") if isinstance(st.get("user_selected"), dict) else {}
         now = time.time()
-        if act == "ap":
-            if target in auth:
-                self._answer(cqid, "该用户已经是授权用户。")
-                self._edit_owner_msg(msg, "✅ 已同意：" + base)
-            elif target in pend or target in rej:
-                auth[target] = {"since": int(now)}
-                pend.pop(target, None)
-                rej.pop(target, None)
-                st.update({"authorized": auth, "pending": pend, "rejected": rej})
-                save_state(st)
-                ok = self._notify_user(target, "已通过审核，可以使用了。\n点下方「%s」查看最近 5 封邮件，「%s」选择邮箱；新邮件会自动推送给你。"
-                                       % (BUTTON_TEXT, SWITCH_TEXT), keyboard=True)
-                self._answer(cqid, "已同意")
-                self._edit_owner_msg(msg, "✅ 已同意：" + base + ("" if ok else "\n⚠️ 通知对方失败（对方可能还没打开和机器人的对话）"))
-                log("已同意 1 个使用申请，当前授权用户 %d 人" % len(auth))
-            else:
-                self._answer(cqid, "这个申请已失效，请让对方重新发消息申请。")
-                self._edit_owner_msg(msg, "⚠️ 申请已失效：" + base)
-        elif act == "rj":
-            if target in auth:
-                self._answer(cqid, "该用户已经是授权用户，要移除请用 /users。")
-            elif target in pend or target in rej:
-                pend.pop(target, None)
-                rej[target] = now
-                st.update({"pending": pend, "rejected": rej})
-                save_state(st)
-                self._notify_user(target, "申请未通过。")
-                self._answer(cqid, "已拒绝")
-                self._edit_owner_msg(msg, "❌ 已拒绝：" + base,
-                                     [[{"text": "✅ 改为同意", "callback_data": "ap:" + target}]])
-                log("已拒绝 1 个使用申请")
-            else:
-                self._answer(cqid, "这个申请已失效。")
-                self._edit_owner_msg(msg, "⚠️ 申请已失效：" + base)
-        elif act == "kk":
-            if target in auth:
-                auth.pop(target, None)
-                usel.pop(target, None)
-                rej[target] = now  # 同样进入 24 小时冷却，避免被踢后立刻刷申请
-                st.update({"authorized": auth, "user_selected": usel, "rejected": rej})
-                save_state(st)
-                self._notify_user(target, "你的使用权限已被移除。", remove_keyboard=True)
-                self._answer(cqid, "已踢除")
-                self._edit_owner_msg(msg, "🚫 已踢除：" + base)
-                log("已踢除 1 个用户，当前授权用户 %d 人" % len(auth))
-            else:
-                self._answer(cqid, "该用户已不在授权列表中。")
-                self._edit_owner_msg(msg, "🚫 已踢除：" + base)
+        outcome = "invalid"
+        n_auth = 0
+        with STATE_LOCK:
+            st = load_state() or {}
+            auth = st.get("authorized") if isinstance(st.get("authorized"), dict) else {}
+            pend = st.get("pending") if isinstance(st.get("pending"), dict) else {}
+            rej = st.get("rejected") if isinstance(st.get("rejected"), dict) else {}
+            usel = st.get("user_selected") if isinstance(st.get("user_selected"), dict) else {}
+            if act == "ap":
+                if target in auth:
+                    outcome = "ap_already"
+                elif target in pend or target in rej:
+                    auth[target] = {"since": int(now)}
+                    pend.pop(target, None)
+                    rej.pop(target, None)
+                    st.update({"authorized": auth, "pending": pend, "rejected": rej})
+                    save_state(st)
+                    outcome, n_auth = "ap_ok", len(auth)
+                else:
+                    outcome = "ap_gone"
+            elif act == "rj":
+                if target in auth:
+                    outcome = "rj_isauth"
+                elif target in pend or target in rej:
+                    pend.pop(target, None)
+                    rej[target] = now
+                    st.update({"pending": pend, "rejected": rej})
+                    save_state(st)
+                    outcome = "rj_ok"
+                else:
+                    outcome = "rj_gone"
+            elif act == "kk":
+                if target in auth:
+                    auth.pop(target, None)
+                    usel.pop(target, None)
+                    rej[target] = now  # 同样进入 24 小时冷却，避免被踢后立刻刷申请
+                    st.update({"authorized": auth, "user_selected": usel, "rejected": rej})
+                    save_state(st)
+                    outcome, n_auth = "kk_ok", len(auth)
+                else:
+                    outcome = "kk_gone"
+        if outcome == "ap_already":
+            self._answer(cqid, "该用户已经是授权用户。")
+            self._edit_owner_msg(msg, "✅ 已同意：" + base)
+        elif outcome == "ap_ok":
+            ok = self._notify_user(target, "已通过审核，可以使用了。\n点下方「%s」查看最近 5 封邮件，「%s」选择邮箱；新邮件会自动推送给你。"
+                                   % (BUTTON_TEXT, SWITCH_TEXT), keyboard=True)
+            self._answer(cqid, "已同意")
+            self._edit_owner_msg(msg, "✅ 已同意：" + base + ("" if ok else "\n⚠️ 通知对方失败（对方可能还没打开和机器人的对话）"))
+            log("已同意 1 个使用申请，当前授权用户 %d 人" % n_auth)
+        elif outcome == "ap_gone":
+            self._answer(cqid, "这个申请已失效，请让对方重新发消息申请。")
+            self._edit_owner_msg(msg, "⚠️ 申请已失效：" + base)
+        elif outcome == "rj_isauth":
+            self._answer(cqid, "该用户已经是授权用户，要移除请用 /users。")
+        elif outcome == "rj_ok":
+            self._notify_user(target, "申请未通过。")
+            self._answer(cqid, "已拒绝")
+            self._edit_owner_msg(msg, "❌ 已拒绝：" + base,
+                                 [[{"text": "✅ 改为同意", "callback_data": "ap:" + target}]])
+            log("已拒绝 1 个使用申请")
+        elif outcome == "rj_gone":
+            self._answer(cqid, "这个申请已失效。")
+            self._edit_owner_msg(msg, "⚠️ 申请已失效：" + base)
+        elif outcome == "kk_ok":
+            self._notify_user(target, "你的使用权限已被移除。", remove_keyboard=True)
+            self._answer(cqid, "已踢除")
+            self._edit_owner_msg(msg, "🚫 已踢除：" + base)
+            log("已踢除 1 个用户，当前授权用户 %d 人" % n_auth)
+        elif outcome == "kk_gone":
+            self._answer(cqid, "该用户已不在授权列表中。")
+            self._edit_owner_msg(msg, "🚫 已踢除：" + base)
         else:
             self._answer(cqid, "无效操作。")
 
@@ -1065,14 +1696,14 @@ class Bot:
             key = data[3:]
             for e, _c in ACCOUNTS:
                 if account_key(e) == key:
-                    st = load_state() or {}
-                    if role == "owner":
-                        st["selected"] = key
-                    else:
-                        us = st.get("user_selected") if isinstance(st.get("user_selected"), dict) else {}
-                        us[uid] = key
-                        st["user_selected"] = us
-                    save_state(st)
+                    def _sel(st, key=key, role=role, uid=uid):
+                        if role == "owner":
+                            st["selected"] = key
+                        else:
+                            us = st.get("user_selected") if isinstance(st.get("user_selected"), dict) else {}
+                            us[uid] = key
+                            st["user_selected"] = us
+                    update_state(_sel)
                     text = "✅ 已切换到：%s" % e
                     break
             if text is None:
@@ -1104,38 +1735,61 @@ def initial_updates(bot, state):
             continue
         if now - float(msg.get("date", 0) or 0) <= STALE_SECONDS:
             fresh += 1
-    advance(state, ups)
-    state["tg_offset_init"] = True
-    if "tg_offset" not in state:
-        state["tg_offset"] = None  # 没有积压消息；标记已初始化
-    save_state(state)
+
+    def _init(st):
+        advance(st, ups)
+        st["tg_offset_init"] = True
+        if "tg_offset" not in st:
+            st["tg_offset"] = None  # 没有积压消息；标记已初始化
+    new = update_state(_init)
+    state.clear()
+    state.update(new)
     if fresh:
         bot.show_keyboard()
     log("按钮功能已初始化：清理了 %d 条以前的消息，其中最近 10 分钟内的有效消息 %d 条%s"
         % (len(ups), fresh, "，已显示按钮一次" if fresh else ""))
 
 
+def lane_key_for(u):
+    """每个已授权用户（和管理员）一条车道；陌生人共用一条，避免被刷出一堆线程。"""
+    try:
+        node = u.get("callback_query") if isinstance(u.get("callback_query"), dict) else u.get("message")
+        fid = (node or {}).get("from", {}).get("id")
+        if isinstance(fid, int):
+            s = str(fid)
+            if s == owner_id() or s in authorized_ids(load_state()):
+                return s
+    except Exception:
+        pass
+    return "_stranger"
+
+
+def _process_update(bot, u):
+    try:
+        cq = u.get("callback_query") if isinstance(u, dict) else None
+        if isinstance(cq, dict):
+            bot.handle_callback(cq)
+        else:
+            bot.handle_message(u)
+    except SystemExit:
+        raise
+    except Exception as e:
+        log("错误：处理一条 Telegram 消息时出错（%s）" % type(e).__name__)
+
+
 def handle_updates(bot, state, updates):
-    """逐条处理并确认（先保存 offset，再回复，保证同一次按键不会被回复两次）。"""
+    """逐条确认（先保存 offset，再交给对应用户的车道处理，保证同一次按键不会被回复两次）。
+    不同用户的请求同时处理；同一个用户的请求按顺序处理。"""
     for u in updates:
         uid = u.get("update_id") if isinstance(u, dict) else None
         if isinstance(uid, int):
-            disk = load_state()
-            if isinstance(disk, dict):
-                state.clear()
-                state.update(disk)  # 保留回调里保存的选择等最新内容
-            state["tg_offset"] = uid + 1
-            save_state(state)
-        try:
-            cq = u.get("callback_query") if isinstance(u, dict) else None
-            if isinstance(cq, dict):
-                bot.handle_callback(cq)
-            else:
-                bot.handle_message(u)
-        except SystemExit:
-            raise
-        except Exception as e:
-            log("错误：处理一条 Telegram 消息时出错（%s）" % type(e).__name__)
+            def _ack(st, uid=uid):
+                st["tg_offset"] = uid + 1
+            new = update_state(_ack)
+            state.clear()
+            state.update(new)
+        if isinstance(u, dict):
+            LANES.submit(lane_key_for(u), lambda u=u: _process_update(bot, u))
 
 
 def check_mail_once(state, tg, chat_id, first_check):
@@ -1286,64 +1940,89 @@ def main_loop():
     run_seconds = env_int("RUN_SECONDS", 270, 1)
     mail_interval = env_int("MAIL_CHECK_SECONDS", 60, 5)
     poll_timeout = env_int("TG_POLL_TIMEOUT", 25, 0)
+    keepalive = _env_float("IMAP_KEEPALIVE_SECONDS", 30.0)
+    drain_seconds = env_int("DRAIN_SECONDS", 90, 1)
     start = time.monotonic()
     deadline = start + run_seconds
 
     state = load_state()
-    tg = GuardTG(tg_client())
+    limited = LimitedTG(tg_client())
+    tg = GuardTG(limited)
     bot = Bot(tg, chat_id)
-    rc = 0
-    checks = 0
-    try:
-        state, code = check_all_accounts(state, tg, chat_id, True)
-        checks += 1
-        if code:
-            rc = code
-        state = load_state() or state or {}
-        last_check = time.monotonic()
+    stop = threading.Event()
+    box = {"rc": 0, "checks": 0}
+    for acct in ACCOUNTS:
+        session_for(acct)
+    keeper = threading.Thread(target=keeper_loop, args=(stop, keepalive), name="keeper", daemon=True)
+    keeper.start()
 
-        if not state.get("tg_offset_init"):
-            initial_updates(bot, state)
+    def checker():
+        st = state
+        first = True
+        while not stop.is_set():
+            try:
+                st, code = check_all_accounts(st, tg, chat_id, first)
+                box["checks"] += 1
+                box["rc"] = code or 0  # 以最近一次检查为准：中途断线但已自动恢复的，本次运行不算失败
+            except Exception as e:  # noqa: BLE001
+                log("错误：检查邮件线程出错（%s）" % type(e).__name__)
+            first = False
+            if stop.wait(mail_interval):
+                break
+
+    chk = threading.Thread(target=checker, name="checker", daemon=True)
+    chk.start()
+    try:
+        cur = load_state() or {}
+        if not cur.get("tg_offset_init"):
+            initial_updates(bot, cur)
 
         while True:
             now = time.monotonic()
             if now >= deadline:
                 break
-            if now - last_check >= mail_interval:
-                state, code = check_all_accounts(state, tg, chat_id, False)
-                checks += 1
-                last_check = time.monotonic()
-                if code:
-                    rc = code
-                state = load_state() or state
+            remaining = deadline - now
+            cur = load_state() or {}
+            if bot.conflict or not cur.get("tg_offset_init"):
+                time.sleep(max(0.0, min(remaining, 5)))
+                if not cur.get("tg_offset_init") and not bot.conflict:
+                    initial_updates(bot, cur)
                 continue
-            remaining = deadline - time.monotonic()
-            until_mail = mail_interval - (time.monotonic() - last_check)
-            if bot.conflict or not state.get("tg_offset_init"):
-                time.sleep(max(0.0, min(remaining, until_mail, 5)))
-                if not state.get("tg_offset_init") and not bot.conflict:
-                    initial_updates(bot, state)
-                continue
-            t = int(min(poll_timeout, remaining, max(0.0, until_mail)))
+            t = int(min(poll_timeout, remaining))
             if t <= 0:
                 if remaining < 1:
                     break
                 time.sleep(min(0.5, max(0.0, remaining)))
                 continue
-            ups = bot.get_updates(state.get("tg_offset"), t)
+            ups = bot.get_updates(cur.get("tg_offset"), t)
             if ups is None:
                 time.sleep(min(5, max(0.0, deadline - time.monotonic())))
                 continue
             if ups:
-                handle_updates(bot, state, ups)
+                handle_updates(bot, cur, ups)
     except SystemExit:
         pass
     finally:
+        stop.set()
+        end = time.monotonic() + drain_seconds
+        chk.join(max(0.0, end - time.monotonic()))
+        left = LANES.drain(max(0.0, end - time.monotonic()))
+        if left or chk.is_alive():
+            log("提示：收尾时还有 %d 项没做完（超过 %d 秒），已放弃" % (left + (1 if chk.is_alive() else 0), drain_seconds))
+        for s in list(SESSIONS.values()):
+            s.close()
+        keeper.join(2)
         st = load_state()
         if st is not None:
             save_state(st)
-    log("本次在线 %d 秒，检查邮件 %d 次，回复按钮请求 %d 次" % (int(time.monotonic() - start), checks, bot.recent_requests))
-    return rc
+    logins = sum(s.logins for s in SESSIONS.values())
+    drops = sum(s.drops for s in SESSIONS.values())
+    log("本次在线 %d 秒，检查邮件 %d 次，回复按钮请求 %d 次" % (int(time.monotonic() - start), box["checks"], bot.recent_requests))
+    log("邮箱登录 %d 次（断线重连 %d 次），同时处理的用户线 %d 条，Telegram 限流重试 %d 次"
+        % (logins, drops, LANES.count(), limited.retries_429))
+    if STATS.get("others_failed"):
+        log("提示：有 %d 封邮件发送给其他授权用户失败（不影响管理员和其他人）" % STATS["others_failed"])
+    return box["rc"]
 
 
 
@@ -1558,7 +2237,7 @@ def render_header_card(idx, frm, subj, date, verdict, reason, out_path, payer_li
 # ---------------- v5：PDF 付款方实名核对 ----------------
 
 PAYER = {"name": ""}
-PAYER_COUNTS = {"相符": 0, "不符": 0, "未读取": 0}
+PAYER_COUNTS = _TLDict({"相符": 0, "不符": 0, "未读取": 0})
 
 
 def payer_enabled():
@@ -2026,7 +2705,7 @@ def urllib_pathname(path):
 import hashlib
 
 ACCOUNTS = []          # [(邮箱, 授权码)]，顺序：MAIL_ACCOUNTS 各行，然后旧的 MAIL163_EMAIL
-CURRENT = {"label": None, "key": None}
+CURRENT = _TLDict({"label": None, "key": None})
 
 
 def parse_mail_accounts(include_legacy=True, quiet=False):
@@ -2146,54 +2825,40 @@ def handle_account_login_failure(state, key, addr, category):
             log("错误提醒发送失败（Telegram）")
     else:
         log("错误提醒在 6 小时内已发送过，本次不再发送")
-    save_state(keep_latest_selected(state))
+    save_checker_state(state)
 
 
-def check_account_once(state, tg, chat_id, first_check, account, had_accounts):
-    """检查一个邮箱。state 为整体状态（含 accounts）。返回错误码或 None。"""
+def check_account_once(state, tg, chat_id, first_check, account, had_accounts, recipients=None):
+    """检查一个邮箱。state 为整体状态（含 accounts）。返回错误码或 None。
+    v14：用该邮箱的常驻连接读取（锁内很短），渲染一次后同时发给所有人（锁外、各人各自的车道）。"""
     addr, _code = account
     key = account_key(addr)
     accts = state.setdefault("accounts", {})
-    M, err = connect_and_login(account)
-    if err:
-        handle_account_login_failure(state, key, addr, err)
-        return 2
-    CURRENT["label"], CURRENT["key"] = addr, key
-    SEEN.clear()
-    INTERNALDATES.clear()
-    img_dir = tempfile.mkdtemp(prefix="mail163_")
-    try:
-        typ, _ = M.select("INBOX", readonly=True)
-        if typ != "OK":
-            log("错误：无法打开收件箱")
-            return 4
+    sess = session_for(account)
+    ast = accts.get(key)
+    mail_state = ast if (isinstance(ast, dict) and "uidvalidity" in ast) else None
+    sent_prev0 = set(int(x) for x in (mail_state or {}).get("sent", []))
+    first_test = first_check and (os.environ.get("FIRST_RUN_SEND_LATEST") or "").strip().lower() in ("1", "true", "yes")
+    pr = previous_runs() if (mail_state is None and not had_accounts and first_check) else None
+    acct_no = ACCOUNTS.index(account) + 1
+
+    def gather(M):
         try:
-            probe_headers_once(M, state, key, ACCOUNTS.index(account) + 1)
+            probe_headers_once(M, state, key, acct_no)
         except Exception:
             pass
         uv = uidvalidity(M)
         all_uids = uid_search_all(M)
         max_uid = all_uids[-1] if all_uids else 0
-        tess = fr.find_tesseract()
-        lang = "chi_sim+eng"
-        if tess:
-            langs = fr.tesseract_langs(tess)
-            keep = [l for l in lang.split("+") if not langs or l in langs]
-            lang = "+".join(keep) or "eng"
-
-        first_test = first_check and (os.environ.get("FIRST_RUN_SEND_LATEST") or "").strip().lower() in ("1", "true", "yes")
-        ast = accts.get(key)
-        mail_state = ast if (isinstance(ast, dict) and "uidvalidity" in ast) else None
-        sent_prev = set(int(x) for x in (mail_state or {}).get("sent", []))
+        sent_prev = set(sent_prev0)
         to_send = []
-
         if mail_state is not None and str(mail_state.get("uidvalidity", "")) == uv:
             mode = "正常"
             last_uid = int(mail_state.get("last_uid", 0) or 0)
             to_send = [u for u in all_uids if u > last_uid and u not in sent_prev]
         elif mail_state is None and had_accounts:
             mode = "新邮箱"
-        elif mail_state is None and first_check and previous_runs() == 0:
+        elif mail_state is None and first_check and pr == 0:
             mode = "首次运行"
             if first_test and all_uids:
                 to_send = [all_uids[-1]]
@@ -2206,7 +2871,24 @@ def check_account_once(state, tg, chat_id, first_check, account, had_accounts):
                     continue
                 to_send.append(u)
             sent_prev = set() if (mail_state is None or str(mail_state.get("uidvalidity", "")) != uv) else sent_prev
+        return {"uv": uv, "max_uid": max_uid, "mode": mode, "to_send": to_send, "sent_prev": sent_prev}
 
+    wait = env_int("CHECK_WAIT_SECONDS", 25, 1)
+    try:
+        okg, plan = sess.run(gather, wait)
+        if not okg:
+            if plan == "无法打开收件箱":
+                log("错误：无法打开收件箱")
+                return 4
+            handle_account_login_failure(state, key, addr, plan)
+            return 2
+        uv, max_uid, mode = plan["uv"], plan["max_uid"], plan["mode"]
+        to_send, sent_prev = plan["to_send"], plan["sent_prev"]
+
+        recips = [str(x) for x in (recipients or [chat_id])]
+        owner = str(chat_id)
+        if owner not in recips:
+            recips.insert(0, owner)
         ok_count = 0
         photos = 0
         failed = 0
@@ -2214,21 +2896,40 @@ def check_account_once(state, tg, chat_id, first_check, account, had_accounts):
         verdicts_sent = []
         img_total_sent = 0
         att_total_sent = 0
-        for _k in PAYER_COUNTS:
-            PAYER_COUNTS[_k] = 0
+        payer_sum = 0
         for i, uid in enumerate(sorted(to_send), 1):
-            raw = fetch_body(M, uid)
+            okf, raw = sess.run(lambda M, u=uid: fetch_cached(M, key, uv, u), wait)
+            if not okf:
+                raise RuntimeError("fetch")
             if not raw:
                 failed += 1
                 continue
-            ok, ph, _v = send_recent_mail(tg, chat_id, i, raw, img_dir, tess, lang, uid)
+            rend = get_rendered((key, uv, uid, i), lambda: render_mail(addr, i, raw, uid))
+            img_total_sent += rend.img_count
+            att_total_sent += rend.att_count
+            payer_sum += rend.payer.get("相符", 0)
+            futs = {}
+            for r in recips:
+                futs[r] = LANES.submit(r, lambda r=r: play_ops(tg, r, rend))
+            for r, fut in futs.items():
+                if r != owner:
+                    def _cb(f):
+                        try:
+                            ok_, _p = f.result()
+                        except Exception:
+                            ok_ = False
+                        if not ok_:
+                            stat_add("others_failed")
+                    fut.add_done_callback(_cb)
+            try:
+                ok, ph = futs[owner].result(timeout=600)
+            except Exception:
+                ok, ph = False, 0
             photos += ph
-            img_total_sent += count_images(raw)
-            att_total_sent += count_attachments(raw)
             if ok:
                 ok_count += 1
                 sent_now.add(uid)
-                verdicts_sent.append(_v)
+                verdicts_sent.append(rend.verdict)
             else:
                 failed += 1
 
@@ -2245,14 +2946,19 @@ def check_account_once(state, tg, chat_id, first_check, account, had_accounts):
             counts = {"官方": 0, "可疑": 0, "未验证": 0}
             for v in verdicts_sent:
                 counts[v] = counts.get(v, 0) + 1
-            tg_send_text_kb(tg, chat_id, summary_text("📊 新邮件汇总", addr, counts, img_total_sent, att_total_sent))
+            for _k in PAYER_COUNTS:
+                PAYER_COUNTS[_k] = 0
+            PAYER_COUNTS["相符"] = payer_sum
+            stext = summary_text("📊 新邮件汇总", addr, counts, img_total_sent, att_total_sent)
+            for r in recips:
+                LANES.submit(r, lambda r=r: tg_send_text_kb(tg, r, stext))
         cur_ast = accts.get(key)  # 可能已被标头探测写入标记
         new_ast = dict(cur_ast) if isinstance(cur_ast, dict) else (dict(ast) if isinstance(ast, dict) else {})
         new_ast["last_uid"] = progress
         new_ast["sent"] = sorted(sent_prev | sent_now)[-KEEP_SENT:]
         new_ast["uidvalidity"] = uv
         accts[key] = new_ast
-        save_state(keep_latest_selected(state))
+        save_checker_state(state)
 
         if mode == "新邮箱":
             log("新加入的邮箱：已记录当前进度，不发送旧邮件。")
@@ -2267,34 +2973,23 @@ def check_account_once(state, tg, chat_id, first_check, account, had_accounts):
     except Exception as e:
         log("错误：处理邮件时出错（%s）" % type(e).__name__)
         return None
-    finally:
-        CURRENT["label"], CURRENT["key"] = None, None
-        shutil.rmtree(img_dir, ignore_errors=True)
-        try:
-            M.logout()
-        except Exception:
-            pass
 
 
 def check_all_accounts(state, tg, chat_id, first_check):
     """依次检查所有邮箱。返回 (state, 错误码或 None)。一个邮箱失败不影响其他邮箱。"""
     state = prepare_accounts_state(load_state() or state)
-    ids = recipient_ids(state)
-    if len(ids) > 1:  # v13：新邮件同时推送给管理员和所有已授权用户
-        tg = FanoutTG(tg, ids)
+    ids = recipient_ids(state)  # 管理员在最前面，然后是所有已授权用户
     had_accounts = any(isinstance(v, dict) and "uidvalidity" in v for v in state["accounts"].values())
     rc = None
     for n, account in enumerate(ACCOUNTS, 1):
         try:
-            code = check_account_once(state, tg, chat_id, first_check, account, had_accounts)
+            code = check_account_once(state, tg, chat_id, first_check, account, had_accounts, recipients=ids)
         except Exception as e:
             log("错误：第 %d 个邮箱检查出错（%s）" % (n, type(e).__name__))
             code = None
         if code and not rc:
             rc = code
         state = prepare_accounts_state(load_state() or state)
-    if isinstance(tg, FanoutTG) and tg.failed:
-        log("提示：有 %d 次发送给其他授权用户失败（不影响管理员和其他人）" % tg.failed)
     return state, rc
 
 
@@ -2559,7 +3254,7 @@ def probe_headers_once(M, state, key, acct_no):
             ast = {}
             accts[key] = ast
         ast["header_probe_done"] = True
-        save_state(keep_latest_selected(state))
+        save_checker_state(state)
     except Exception as e:
         log("提示：标头字段名探测未完成（%s）" % type(e).__name__)
 
