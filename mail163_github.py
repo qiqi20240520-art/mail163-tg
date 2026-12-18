@@ -728,7 +728,99 @@ def classify_command(text):
         return "start"
     if cmd == "/users":
         return "users"
+    if cmd == "/find":
+        return "find"
     return None
+
+
+# ---------------- v16：/find 关键词（在当前邮箱最近的邮件里查找） ----------------
+FIND_SCAN_LIMIT = 50     # 每次最多查看最近多少封
+FIND_MAX_RESULTS = 5     # 最多显示多少封匹配的邮件
+FIND_USAGE = "用法：/find 关键词（例如：/find 支付宝）"
+
+
+def find_keyword(text):
+    """从「/find 关键词」或「/find@机器人名 关键词」中取出关键词（去掉首尾空白）。"""
+    t = (text or "").strip()
+    parts = t.split(None, 1)
+    return parts[1].strip() if len(parts) > 1 else ""
+
+
+def _find_body_texts(msg):
+    """邮件正文（纯文本和 HTML 转成的文字）。"""
+    import html as htmlmod
+    out = []
+    for part in msg.walk():
+        if part.is_multipart():
+            continue
+        ctype = part.get_content_type()
+        disp = (part.get_content_disposition() or "").lower()
+        if ctype not in ("text/plain", "text/html") or disp == "attachment" or part.get_filename():
+            continue
+        try:
+            t = _decode_part(part)
+        except Exception:
+            continue
+        if ctype == "text/html":
+            t = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", t)
+            t = re.sub(r"(?s)<[^>]+>", " ", t)
+            t = htmlmod.unescape(t)
+        out.append(t)
+    return out
+
+
+def _find_pdf_texts(msg):
+    """PDF 附件里的文字（复用付款方检查用的 pdf_texts：pdftotext，必要时 OCR）。"""
+    out = []
+    tess = lang = None
+    for fn, payload in extract_attachments(msg):
+        if not is_pdf(fn, payload) or not payload or len(payload) > DOC_LIMIT:
+            continue
+        if tess is None and lang is None:
+            tess, lang = ocr_conf()
+        fd, path = tempfile.mkstemp(suffix=".pdf", prefix="find_")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(payload)
+            texts, _err = pdf_texts(path, tess, lang)
+            out.extend(texts)
+        except Exception:
+            pass
+        finally:
+            try:
+                os.remove(path)
+            except Exception:
+                pass
+    return out
+
+
+def mail_contains_keyword(raw, keyword):
+    """关键词（不分大小写）是否出现在主题、寄件人、正文或 PDF 附件文字里。"""
+    kw = keyword.casefold()
+    try:
+        msg = email.message_from_bytes(raw)
+    except Exception:
+        return False
+    try:
+        fields = [fr.dec(msg.get("Subject")) or "", fr.fmt_from(msg.get("From")) or ""]
+    except Exception:
+        fields = []
+    for t in fields:
+        if kw in t.casefold():
+            return True
+    try:
+        for t in _find_body_texts(msg):
+            if kw in t.casefold():
+                return True
+    except Exception:
+        pass
+    try:
+        for t in _find_pdf_texts(msg):
+            if kw in t.casefold():
+                return True
+    except Exception:
+        pass
+    return False
 
 
 def authorized(upd, chat_id):
@@ -1426,6 +1518,86 @@ class Bot:
             log("错误：回复最近邮件时出错（%s）" % type(e).__name__)
             tg_send_text_kb(self.tg, chat, "⚠️ 读取最近邮件时出错，请稍后再试。")
 
+    def reply_find(self, chat, keyword):
+        """v16：在该用户当前选择的邮箱里，最近 FIND_SCAN_LIMIT 封（最新在前）中查找关键词，
+        匹配的邮件（最多 FIND_MAX_RESULTS 封）按「最近5封」相同的格式只发给该用户。
+        日志只记录数量，不记录关键词、邮件内容或用户。"""
+        if not keyword:
+            tg_send_text_kb(self.tg, chat, FIND_USAGE)
+            return
+        if len(keyword) > 100:
+            tg_send_text_kb(self.tg, chat, "关键词太长了，请缩短后再试。\n" + FIND_USAGE)
+            return
+        account = selected_account_for(prepare_accounts_state(load_state()), chat)
+        addr = account[0]
+        key = account_key(addr)
+        sess = session_for(account)
+        wait = env_int("REQUEST_WAIT_SECONDS", 45, 1)
+
+        def _notice():
+            tg_send_text_kb(self.tg, chat, "⏳ 正在重新连接邮箱（📮 %s），连上后会自动回复你。" % addr)
+
+        def _list(M):
+            return uidvalidity(M), uid_search_all(M)[-FIND_SCAN_LIMIT:][::-1]  # 最新在前
+
+        tg_send_text_kb(self.tg, chat, "🔍 正在当前邮箱（%s）最近 %d 封里查找「%s」…" % (addr, FIND_SCAN_LIMIT, keyword))
+        try:
+            ok, res = sess.run(_list, wait, _notice)
+            if not ok:
+                if res == "无法打开收件箱":
+                    tg_send_text_kb(self.tg, chat, "⚠️ 暂时无法打开收件箱，请稍后再试。")
+                else:
+                    tg_send_text_kb(self.tg, chat, "⚠️ 暂时无法读取邮箱（📮 %s）：%s。请稍后再试。" % (addr, res))
+                log("查找：读取邮箱失败")
+                return
+            uv, uids = res
+            checked = 0
+            found = []      # [(uid, raw)]
+            capped = False
+            stopped = False
+            failed = False
+            for uid in uids:
+                if LANES.closed:
+                    stopped = True
+                    break
+                ok2, raw = sess.run(lambda M, u=uid: fetch_cached(M, key, uv, u), wait, _notice)
+                if not ok2:
+                    failed = True
+                    break
+                checked += 1
+                if not raw:
+                    continue
+                if mail_contains_keyword(raw, keyword):
+                    found.append((uid, raw))
+                    if len(found) >= FIND_MAX_RESULTS:
+                        capped = checked < len(uids)
+                        break
+            for i, (uid, raw) in enumerate(found, 1):
+                if LANES.closed and i > 1:
+                    stopped = True
+                    break
+                rend = get_rendered((key, uv, uid, i), lambda: render_mail(addr, i, raw, uid))
+                sent_ok, _ph = play_ops(self.tg, chat, rend)
+                if not sent_ok:
+                    break
+            n = len(found)
+            if n == 0:
+                text = "🔍 最近 %d 封里没有找到包含「%s」的邮件。" % (checked, keyword)
+            else:
+                text = "🔍 查找完成：已查 %d 封，找到 %d 封包含「%s」的邮件。" % (checked, n, keyword)
+                if capped:
+                    text += "已显示最新的 %d 封。" % FIND_MAX_RESULTS
+            if failed:
+                text += "\n⚠️ 查找中途读取邮箱出错，结果可能不完整，请稍后再试。"
+            if stopped:
+                text += "\n⚠️ 本次运行即将结束，查找提前停止，结果可能不完整。"
+            tg_send_text_kb(self.tg, chat, text)
+            self.replies += 1
+            log("查找：已查 %d 封，匹配 %d 封%s" % (checked, n, "（中途出错）" if failed else ""))
+        except Exception as e:  # noqa: BLE001
+            log("错误：查找邮件时出错（%s）" % type(e).__name__)
+            tg_send_text_kb(self.tg, chat, "⚠️ 查找时出错，请稍后再试。")
+
     def show_switch(self, chat=None):
         chat = chat or self.chat_id
         st = prepare_accounts_state(load_state())
@@ -1654,7 +1826,9 @@ class Bot:
             return
         if time.time() - float(msg.get("date", 0) or 0) > STALE_SECONDS:
             return
-        if kind == "users":
+        if kind == "find":
+            self.reply_find(uid, find_keyword(msg.get("text")))
+        elif kind == "users":
             if role == "owner":
                 self.show_users()
             else:
