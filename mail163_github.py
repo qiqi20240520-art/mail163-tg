@@ -678,22 +678,17 @@ def _v20_sender_addr(from_raw):
 
 
 def plan_b_text(msg, raw, uid, verdict, reason):
-    """v21 做法一：返回 (文字, 主题行, 折叠块起始字符位置)。
-    折叠块之外（默认可见）：第 1 行 主题（加粗）；第 2 行 验证 · 时间；第 3 行 邮箱：完整邮箱地址；
+    """v22 做法一精简版：返回 (文字, 主题行, 折叠块起始字符位置)。
+    折叠块之外（默认可见）：只有第 1 行 主题（加粗）；
     （命中付款方实名时再加一行提醒，由调用方追加，仍在折叠块之外）。
+    v22：折叠块外不再重复显示「验证 · 时间」和「邮箱：」，这两项只在折叠块里。
     折叠块（Telegram 原生 expandable_blockquote）：📮 邮箱 / 寄件人：完整 From / 时间 / 验证：完整说明。"""
     subj = (fr.dec(msg.get("Subject")) or "").replace("\n", " ").replace("\r", " ").strip() or "(无主题)"
     date = fr.fmt_date(msg.get("Date"), INTERNALDATES.get(uid))
     dt_bj = mail_datetime_bj(msg.get("Date"), INTERNALDATES.get(uid))
     tm = dt_bj.strftime("%m-%d %H:%M") if dt_bj else (date or "")
-    if verdict == "官方":
-        vline = "✅ 官方（DKIM 通过） · " + tm
-    elif verdict == "可疑":
-        vline = "⚠️ 可疑" + (("（%s）" % reason) if reason else "") + " · " + tm
-    else:
-        vline = "❔ 未验证" + (("（%s）" % reason) if reason else "") + " · " + tm
     label = CURRENT.get("label") or ""
-    top = "\n".join([subj, vline, "邮箱：" + label])
+    top = subj
     frm = (fr.dec(msg.get("From")) or "").replace("\n", " ").replace("\r", " ").strip() or "(未知)"
     icon = fr.VERDICT_EMOJI.get(verdict, "")
     vfull = "%s %s" % (icon, verdict) + (("（%s）" % reason) if reason else "")
@@ -702,7 +697,7 @@ def plan_b_text(msg, raw, uid, verdict, reason):
 
 
 def plan_b_entities(text, subj, quote_start=None):
-    """v21 做法一的实体（UTF-16 偏移，按 offset 排序、互不重叠）：
+    """v22 做法一的实体（UTF-16 偏移，按 offset 排序、互不重叠）：
     主题行加粗 + 付款方实名加粗 + 从折叠块第一行到文字末尾的 expandable_blockquote。"""
     ents = []
     if subj and text.startswith(subj):
@@ -772,7 +767,7 @@ def send_recent_mail(tg, chat_id, idx, raw, img_dir, tess, lang, uid=None):
         pl = payer_match_line()
         if pl not in text:
             text += "\n" + pl
-    # v21：折叠详情放在最后，付款方提醒（如有）留在折叠块之外
+    # v22：折叠详情放在最后，付款方提醒（如有）留在折叠块之外
     text += "\n" + quote
     quote_start = len(text) - len(quote)
     ents = plan_b_entities(text, subj, quote_start)
