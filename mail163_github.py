@@ -500,6 +500,20 @@ def handle_login_failure(state, category):
 BUTTON_TEXT = "📬 最近5封"
 SWITCH_TEXT = "🔀 切换邮箱"
 KEYBOARD = {"keyboard": [[{"text": BUTTON_TEXT}, {"text": SWITCH_TEXT}]], "resize_keyboard": True, "is_persistent": True}
+USERS_BUTTON_TEXT = "👥 用户管理"
+# v29：管理员的底部键盘多一个「👥 用户管理」；普通用户仍只有两个按钮
+OWNER_KEYBOARD = {"keyboard": [[{"text": BUTTON_TEXT}, {"text": SWITCH_TEXT}, {"text": USERS_BUTTON_TEXT}]],
+                  "resize_keyboard": True, "is_persistent": True}
+
+
+def keyboard_for(chat_id):
+    """按接收者返回底部键盘：管理员 3 个按钮，其他人 2 个按钮。"""
+    try:
+        if str(chat_id) == owner_id():
+            return OWNER_KEYBOARD
+    except Exception:
+        pass
+    return KEYBOARD
 STALE_SECONDS = 600
 
 
@@ -513,7 +527,7 @@ def env_int(name, default, minimum=0):
 
 def with_keyboard(data):
     data = dict(data)
-    data["reply_markup"] = json.dumps(KEYBOARD, ensure_ascii=False)
+    data["reply_markup"] = json.dumps(keyboard_for(data.get("chat_id")), ensure_ascii=False)
     return data
 
 
@@ -915,6 +929,8 @@ def classify_command(text):
     if cmd == "/start":
         return "start"
     if cmd == "/users":
+        return "users"
+    if t == USERS_BUTTON_TEXT or t == "用户管理":
         return "users"
     if cmd == "/find":
         return "find"
@@ -2112,7 +2128,7 @@ def authorized(upd, chat_id):
 # 状态丢失时名单为空，只有管理员能用（失败时关闭，不会误给陌生人权限）。
 
 PENDING_TTL = 7 * 24 * 3600        # 待审核申请 7 天后失效，对方可再次申请
-REJECT_COOLDOWN = 24 * 3600        # 被拒绝（或被踢除）后 24 小时内忽略对方的消息
+REJECT_COOLDOWN = 24 * 3600        # 被踢除后 24 小时内忽略对方的消息（v29：被拒绝的人可以马上再次申请）
 MAX_PENDING = 30                   # 同时待审核的申请上限，防止被刷屏
 MAX_USERS_LISTED = 40
 USER_STATE_KEYS = ("authorized", "pending", "rejected", "user_selected")
@@ -2907,6 +2923,17 @@ class Bot:
         except fr.TGError:
             pass
 
+    def _unpin_owner_msg(self, msg):
+        """v29：取消置顶这一条审核消息。必须带 message_id，否则 Telegram 会取消最近置顶的那条，
+        可能误取消其他仍在等待审核的申请。失败时忽略。"""
+        mid = (msg or {}).get("message_id")
+        if not isinstance(mid, int):
+            return
+        try:
+            self.tg.call("unpinChatMessage", {"chat_id": self.chat_id, "message_id": mid})
+        except fr.TGError:
+            pass
+
     def _notify_user(self, uid, text, keyboard=False, remove_keyboard=False):
         """给某个用户发状态消息（申请已收到、通过、拒绝、被移除）。"""
         data = {"chat_id": uid, "text": text}
@@ -2931,8 +2958,10 @@ class Bot:
             try:
                 if now - float(pend.get(uid, 0) or 0) < PENDING_TTL and uid in pend:
                     return  # 已在待审核，忽略重复
-                if uid in rej and now - float(rej.get(uid, 0) or 0) < REJECT_COOLDOWN:
-                    return  # 刚被拒绝 / 踢除，冷却期内忽略
+                rv = rej.get(uid)
+                # v29：只有被踢除的人才有 24 小时冷却；被拒绝的人可以马上再次申请
+                if isinstance(rv, dict) and rv.get("why") == "kick" and now - float(rv.get("t", 0) or 0) < REJECT_COOLDOWN:
+                    return  # 刚被踢除，冷却期内忽略
             except (TypeError, ValueError):
                 pass
             live = [k for k, v in pend.items() if isinstance(v, (int, float)) and now - float(v) < PENDING_TTL]
@@ -2943,11 +2972,18 @@ class Bot:
         text = "有人申请使用：%s (%s) ID %s" % (display_name_of(frm), ("@" + str(uname)) if uname else "无用户名", uid)
         buttons = [[{"text": "✅ 同意", "callback_data": "ap:" + uid}, {"text": "❌ 拒绝", "callback_data": "rj:" + uid}]]
         try:
-            self.tg.call("sendMessage", {"chat_id": self.chat_id, "text": text,
-                                         "reply_markup": json.dumps({"inline_keyboard": buttons}, ensure_ascii=False)})
+            res = self.tg.call("sendMessage", {"chat_id": self.chat_id, "text": text,
+                                              "reply_markup": json.dumps({"inline_keyboard": buttons}, ensure_ascii=False)})
         except fr.TGError:
             log("提示：向管理员发送审核申请失败")
             return
+        # v29：自动置顶这条审核申请（静默置顶）；置顶失败不影响申请流程
+        mid = res.get("message_id") if isinstance(res, dict) else None
+        if isinstance(mid, int):
+            try:
+                self.tg.call("pinChatMessage", {"chat_id": self.chat_id, "message_id": mid, "disable_notification": True})
+            except fr.TGError:
+                log("提示：置顶审核申请失败（不影响审核）")
 
         def _mark(st):
             pend2 = st.get("pending") if isinstance(st.get("pending"), dict) else {}
@@ -3012,7 +3048,8 @@ class Bot:
             if act == "ap":
                 if target in auth:
                     outcome = "ap_already"
-                elif target in pend or target in rej:
+                elif target in pend and _pending_live(pend.get(target), now):
+                    # v29：只能同意当前仍在等待审核的申请（被拒绝后需对方重新申请）
                     auth[target] = {"since": int(now)}
                     pend.pop(target, None)
                     rej.pop(target, None)
@@ -3024,9 +3061,9 @@ class Bot:
             elif act == "rj":
                 if target in auth:
                     outcome = "rj_isauth"
-                elif target in pend or target in rej:
+                elif target in pend:
                     pend.pop(target, None)
-                    rej[target] = now
+                    rej.pop(target, None)  # v29：拒绝后不设冷却，对方可以马上再次申请
                     st.update({"pending": pend, "rejected": rej})
                     save_state(st)
                     outcome = "rj_ok"
@@ -3036,12 +3073,15 @@ class Bot:
                 if target in auth:
                     auth.pop(target, None)
                     usel.pop(target, None)
-                    rej[target] = now  # 同样进入 24 小时冷却，避免被踢后立刻刷申请
+                    rej[target] = {"t": now, "why": "kick"}  # v29：被踢除仍进入 24 小时冷却，避免被踢后立刻刷申请
                     st.update({"authorized": auth, "user_selected": usel, "rejected": rej})
                     save_state(st)
                     outcome, n_auth = "kk_ok", len(auth)
                 else:
                     outcome = "kk_gone"
+        if act in ("ap", "rj"):
+            # v29：审核申请已处理或已失效，取消置顶这一条（踢除按钮在 /users 列表上，不处理）
+            self._unpin_owner_msg(msg)
         if outcome == "ap_already":
             self._answer(cqid, "该用户已经是授权用户。")
             self._edit_owner_msg(msg, "✅ 已同意：" + base)
@@ -3059,8 +3099,7 @@ class Bot:
         elif outcome == "rj_ok":
             self._notify_user(target, "申请未通过。")
             self._answer(cqid, "已拒绝")
-            self._edit_owner_msg(msg, "❌ 已拒绝：" + base,
-                                 [[{"text": "✅ 改为同意", "callback_data": "ap:" + target}]])
+            self._edit_owner_msg(msg, "❌ 已拒绝：" + base)  # v29：不再保留「改为同意」按钮
             log("已拒绝 1 个使用申请")
         elif outcome == "rj_gone":
             self._answer(cqid, "这个申请已失效。")
@@ -4462,6 +4501,14 @@ def prepare_accounts_state(state):
             log("提示：旧版进度无法对应到当前邮箱，已忽略")
     st["accounts"] = accts
     return st
+
+
+def _pending_live(v, now):
+    """待审核申请是否仍在有效期内。"""
+    try:
+        return isinstance(v, (int, float)) and now - float(v) < PENDING_TTL
+    except (TypeError, ValueError):
+        return False
 
 
 def selected_account(state):
