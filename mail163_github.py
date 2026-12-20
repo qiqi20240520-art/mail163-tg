@@ -2713,9 +2713,9 @@ class Bot:
                 return
             uv, uids = res
             if not uids:
-                tg_send_text_kb(self.tg, chat, "📭 📮 邮箱：%s\n收件箱里没有邮件。" % addr)
+                tg_send_text_kb(self.tg, chat, "📭 暂无邮件")  # v23：空邮箱仍给一条简短提示
                 return
-            tg_send_text_kb(self.tg, chat, "📬 最近 5 封 · 📮 邮箱：%s" % addr)
+            # v23：不再先发「📬 最近 5 封 · 📮 邮箱：…」标题，直接发邮件卡片
             counts = {"官方": 0, "可疑": 0, "未验证": 0}
             img_total = 0
             att_total = 0
@@ -2813,10 +2813,11 @@ class Bot:
             # v20：按钮只显示邮箱地址，不再带「1. 」「2. 」编号；当前选中的邮箱前标 ✅
             mark = "✅ " if e == cur else ""
             rows.append([{"text": "%s%s" % (mark, e), "callback_data": "mb:" + account_key(e)}])
-        return "🔀 请选择要查看「%s」的邮箱（当前：%s）" % (BUTTON_TEXT, cur), rows
+        return "🔀 选择邮箱", rows  # v23：菜单文字只写「🔀 选择邮箱」，当前邮箱由按钮上的 ✅ 表示
 
     def refresh_switch_menu(self, chat, msg):
-        """v17：用 editMessageText 同时更新原菜单消息的文字和按钮。点的就是当前邮箱（内容没变）时忽略错误。"""
+        """v23：就地更新原菜单消息的按钮（✅ 跟着移动），文字保持「🔀 选择邮箱」。
+        点的就是当前邮箱、内容没变时，Telegram 返回「message is not modified」，直接忽略。"""
         mid = (msg or {}).get("message_id")
         if not isinstance(mid, int):
             return
@@ -2824,8 +2825,9 @@ class Bot:
         try:
             self.tg.call("editMessageText", {"chat_id": chat, "message_id": mid, "text": text,
                                              "reply_markup": json.dumps({"inline_keyboard": rows}, ensure_ascii=False)})
-        except fr.TGError:
-            pass
+        except fr.TGError as e:
+            if "not modified" not in str(e).lower():
+                log("提示：更新切换邮箱菜单未成功（%s）" % type(e).__name__)
 
     # ---------- v13：权限 ----------
 
@@ -3083,27 +3085,42 @@ class Bot:
         text = None
         if data.startswith("mb:"):
             key = data[3:]
+            target = None
             for e, _c in ACCOUNTS:
                 if account_key(e) == key:
-                    def _sel(st, key=key, role=role, uid=uid):
-                        if role == "owner":
-                            st["selected"] = key
-                        else:
-                            us = st.get("user_selected") if isinstance(st.get("user_selected"), dict) else {}
-                            us[uid] = key
-                            st["user_selected"] = us
-                    update_state(_sel)
-                    text = "✅ 已切换到：%s" % e
+                    target = e
                     break
-            if text is None:
+            if target is None:
+                # 邮箱已不在列表中：仍提示用户重新选择
                 text = "⚠️ 该邮箱已不在列表中，请重新点「%s」。" % SWITCH_TEXT
+                self._answer(cqid, text)
+                tg_send_text_kb(self.tg, uid, text)
+                self.replies += 1
+                return
+            # v23：先看该用户当前选的是不是这个邮箱
+            try:
+                already = account_key(selected_account_for(prepare_accounts_state(load_state()), uid)[0]) == key
+            except Exception:
+                already = False
+
+            def _sel(st, key=key, role=role, uid=uid):
+                if role == "owner":
+                    st["selected"] = key
+                else:
+                    us = st.get("user_selected") if isinstance(st.get("user_selected"), dict) else {}
+                    us[uid] = key
+                    st["user_selected"] = us
+            if not already:
+                update_state(_sel)
+            # v23：只弹一个简短提示，并就地更新菜单按钮；不再另发「✅ 已切换到：…」消息
+            self._answer(cqid, "已是当前邮箱" if already else "已切换")
+            self.refresh_switch_menu(uid, msg)
+            return
         self._answer(cqid, text)
         if text:
             tg_send_text_kb(self.tg, uid, text)
             self.replies += 1
-            # v17：切换成功后，把原来的「切换邮箱」菜单就地更新：文字里的「当前：」和新邮箱的 ✅ 立即跟着变
-            if text.startswith("✅ 已切换到："):
-                self.refresh_switch_menu(uid, msg)
+
 
 
 def advance(state, updates):
