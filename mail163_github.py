@@ -526,7 +526,7 @@ def bold_payer_entities(text):
     name = PAYER.get("name") or ""
     if not name or not text:
         return []
-    marker = "🚫注意⚠️ 付款方实名是："
+    marker = "🚫 注意：付款方实名是"  # v24：去掉重复的 ⚠️ 和「是」后的冒号
     ents = []
     pos = 0
     while True:
@@ -740,6 +740,52 @@ def _v20_send_text(tg, chat_id, text, ents):
     return ok
 
 
+# ---------------- v24：非单笔电子回单（支付宝交易流水证明）提醒 ----------------
+STATEMENT_LINE = "⚠️ 非单笔电子回单"
+_STMT_FILE_WORDS = ("支付宝交易明细", "交易流水证明")
+_STMT_TEXT_WORD = "交易流水证明"
+
+
+def _stmt_norm(t):
+    """去掉空白，便于匹配 PDF 文字层里被拆开的词。"""
+    return re.sub(r"\s+", "", t or "")
+
+
+def is_statement_mail(msg):
+    """v24：邮件是否为支付宝交易流水证明（非单笔电子回单）。
+    a) 任一附件解码文件名含「支付宝交易明细」或「交易流水证明」（加密 ZIP 也适用）；
+    b) 主题或正文（纯文本 / HTML）含「交易流水证明」；
+    c) 任一可读取、未加密的 PDF 附件文字层含「交易流水证明」且不含「电子回单」。
+    只读文件名和文字，不执行附件；出错时当作不是。"""
+    try:
+        for n in _all_attachment_names(msg):
+            nn = _stmt_norm(n)
+            if any(w in nn for w in _STMT_FILE_WORDS):
+                return True
+    except Exception:
+        pass
+    try:
+        if _STMT_TEXT_WORD in _stmt_norm(fr.dec(msg.get("Subject")) or ""):
+            return True
+    except Exception:
+        pass
+    try:
+        for t in _find_body_texts(msg):
+            if _STMT_TEXT_WORD in _stmt_norm(t):
+                return True
+    except Exception:
+        pass
+    try:
+        for t in _find_pdf_texts(msg):
+            nt = _stmt_norm(t)
+            if _STMT_TEXT_WORD in nt and "电子回单" not in nt:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+
 def send_recent_mail(tg, chat_id, idx, raw, img_dir, tess, lang, uid=None):
     """v20 方案 B：一封邮件尽量只占一个气泡——有可发送的附件（或图片）时，把邮件信息放进第 1 个附件/图片的说明里；
     否则（没有附件、第 1 个附件过大/为空、说明超过 1024）先发文字消息，再照常发附件。
@@ -763,6 +809,13 @@ def send_recent_mail(tg, chat_id, idx, raw, img_dir, tess, lang, uid=None):
         if other_hit:
             # v19：主题/正文/附件名/ZIP 命中，按一封「相符」计入汇总（不记录名字或内容）
             PAYER_COUNTS["相符"] = PAYER_COUNTS.get("相符", 0) + 1
+    # v24：交易流水证明（非单笔电子回单）提醒，紧跟主题，位于折叠块之外
+    try:
+        stmt = is_statement_mail(msg)
+    except Exception:
+        stmt = False
+    if stmt:
+        text += "\n" + STATEMENT_LINE
     if matched or other_hit:
         pl = payer_match_line()
         if pl not in text:
@@ -4704,7 +4757,7 @@ def inbox_time_text(dt_bj):
 
 
 def payer_match_line():
-    return "🚫注意⚠️ 付款方实名是：%s" % PAYER["name"]
+    return "🚫 注意：付款方实名是%s" % PAYER["name"]  # v24：新措辞
 
 
 def summary_text(title, addr, counts, img_total, att_total):
