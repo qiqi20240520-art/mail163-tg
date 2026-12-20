@@ -526,7 +526,7 @@ def bold_payer_entities(text):
     name = PAYER.get("name") or ""
     if not name or not text:
         return []
-    marker = "🚫 注意：付款方实名是"  # v24：去掉重复的 ⚠️ 和「是」后的冒号
+    marker = "🚫 黑名单付款方："  # v25：黑名单提醒新措辞
     ents = []
     pos = 0
     while True:
@@ -740,8 +740,8 @@ def _v20_send_text(tg, chat_id, text, ents):
     return ok
 
 
-# ---------------- v24：非单笔电子回单（支付宝交易流水证明）提醒 ----------------
-STATEMENT_LINE = "⚠️ 非单笔电子回单"
+# ---------------- v24/v25：交易流水证明（非电子回单）提醒 ----------------
+STATEMENT_LINE = "⚠️ 交易流水证明，非电子回单"  # v25：新措辞
 _STMT_FILE_WORDS = ("支付宝交易明细", "交易流水证明")
 _STMT_TEXT_WORD = "交易流水证明"
 
@@ -752,7 +752,7 @@ def _stmt_norm(t):
 
 
 def is_statement_mail(msg):
-    """v24：邮件是否为支付宝交易流水证明（非单笔电子回单）。
+    """v24：邮件是否为支付宝交易流水证明（非电子回单）。
     a) 任一附件解码文件名含「支付宝交易明细」或「交易流水证明」（加密 ZIP 也适用）；
     b) 主题或正文（纯文本 / HTML）含「交易流水证明」；
     c) 任一可读取、未加密的 PDF 附件文字层含「交易流水证明」且不含「电子回单」。
@@ -809,7 +809,7 @@ def send_recent_mail(tg, chat_id, idx, raw, img_dir, tess, lang, uid=None):
         if other_hit:
             # v19：主题/正文/附件名/ZIP 命中，按一封「相符」计入汇总（不记录名字或内容）
             PAYER_COUNTS["相符"] = PAYER_COUNTS.get("相符", 0) + 1
-    # v24：交易流水证明（非单笔电子回单）提醒，紧跟主题，位于折叠块之外
+    # v24：交易流水证明（非电子回单）提醒，紧跟主题，位于折叠块之外
     try:
         stmt = is_statement_mail(msg)
     except Exception:
@@ -4757,7 +4757,7 @@ def inbox_time_text(dt_bj):
 
 
 def payer_match_line():
-    return "🚫 注意：付款方实名是%s" % PAYER["name"]  # v24：新措辞
+    return "🚫 黑名单付款方：%s" % PAYER["name"]  # v25：新措辞
 
 
 def summary_text(title, addr, counts, img_total, att_total):
