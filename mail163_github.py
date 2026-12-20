@@ -2131,6 +2131,7 @@ PENDING_TTL = 7 * 24 * 3600        # 待审核申请 7 天后失效，对方可�
 REJECT_COOLDOWN = 24 * 3600        # 被踢除后 24 小时内忽略对方的消息（v29：被拒绝的人可以马上再次申请）
 MAX_PENDING = 30                   # 同时待审核的申请上限，防止被刷屏
 MAX_USERS_LISTED = 40
+USERS_PER_PAGE = 8                 # v30：用户管理列表每页人数
 USER_STATE_KEYS = ("authorized", "pending", "rejected", "user_selected")
 REQUEST_PREFIXES = ("有人申请使用：", "✅ 已同意：", "❌ 已拒绝：", "🚫 已踢除：", "⚠️ 申请已失效：", "👤 ")
 
@@ -2173,6 +2174,12 @@ def selected_account_for(state, chat):
         if account_key(e) == sel:
             return (e, c)
     return ACCOUNTS[0]
+
+
+def _clip_btn(label, limit=42):
+    """按钮文字过长时截断（按字符数），末尾加 …。"""
+    label = str(label)
+    return label if len(label) <= limit else label[:limit - 1] + "…"
 
 
 def display_name_of(frm):
@@ -2998,33 +3005,110 @@ class Bot:
         self._notify_user(uid, "已向管理员申请使用，请等待审核。")
         log("收到 1 个新的使用申请")
 
-    def show_users(self):
-        st = load_state() or {}
-        ids = authorized_ids(st)
+    def _user_label(self, uid):
+        """v30：按需通过 getChat 获取显示名和用户名（不写入 state.json）。失败时返回空。"""
+        name, uname = "", ""
+        try:
+            info = self.tg.call("getChat", {"chat_id": uid})
+            if isinstance(info, dict):
+                n = display_name_of(info)
+                name = "" if n == "(无名称)" else n
+                uname = str(info.get("username") or "").strip()
+        except fr.TGError:
+            pass
+        return name, uname
+
+    def build_users_page(self, page=1):
+        """v30：单条消息的用户管理列表，每页 USERS_PER_PAGE 人，返回 (文字, 按钮行)。"""
+        ids = authorized_ids(load_state() or {})
         if not ids:
-            tg_send_text_kb(self.tg, self.chat_id, "👥 目前没有其他已授权用户（管理员始终可用）。")
+            return "👥 目前没有其他已授权用户（管理员始终可用）。", []
+        total = len(ids)
+        pages = (total + USERS_PER_PAGE - 1) // USERS_PER_PAGE
+        try:
+            page = int(page)
+        except (TypeError, ValueError):
+            page = 1
+        page = max(1, min(page, pages))
+        page_ids = ids[(page - 1) * USERS_PER_PAGE: page * USERS_PER_PAGE]
+        rows = []
+        for uid in page_ids:
+            # 只查询当前页的用户，用户多时也不会大量请求 Telegram
+            name, uname = self._user_label(uid)
+            if name and uname:
+                label = "👤 %s (@%s)" % (name, uname)
+            elif name:
+                label = "👤 %s · ID %s" % (name, uid)
+            else:
+                label = "👤 ID %s" % uid
+            rows.append([{"text": _clip_btn(label), "callback_data": "uk:%s:%d" % (uid, page)}])
+        if pages > 1:
+            rows.append([
+                {"text": "⬅️ 上一页", "callback_data": "up:%d" % (page - 1)} if page > 1
+                else {"text": "·", "callback_data": "up:noop"},
+                {"text": "%d / %d" % (page, pages), "callback_data": "up:noop"},
+                {"text": "下一页 ➡️", "callback_data": "up:%d" % (page + 1)} if page < pages
+                else {"text": "·", "callback_data": "up:noop"},
+            ])
+        return "👥 已授权用户（共 %d 人）\n点击下方用户可移除使用权限：" % total, rows
+
+    def show_users(self):
+        """v30：只发 1 条消息；有用户时附带用户按钮（每页 8 人）。"""
+        text, rows = self.build_users_page(1)
+        if not rows:
+            tg_send_text_kb(self.tg, self.chat_id, text)
+            self.replies += 1
             return
-        tg_send_text_kb(self.tg, self.chat_id, "👥 已授权用户 %d 人（管理员始终可用）：" % len(ids))
-        for uid in ids[:MAX_USERS_LISTED]:
-            name, uname = "(无法获取名称)", "无用户名"
-            try:
-                info = self.tg.call("getChat", {"chat_id": uid})
-                if isinstance(info, dict):
-                    name = display_name_of(info)
-                    if info.get("username"):
-                        uname = "@" + str(info["username"])
-            except fr.TGError:
-                pass
-            try:
-                self.tg.call("sendMessage", {
-                    "chat_id": self.chat_id, "text": "👤 %s (%s) ID %s" % (name, uname, uid),
-                    "reply_markup": json.dumps({"inline_keyboard": [[{"text": "踢除", "callback_data": "kk:" + uid}]]},
-                                               ensure_ascii=False)})
-            except fr.TGError:
-                pass
-        if len(ids) > MAX_USERS_LISTED:
-            tg_send_text_kb(self.tg, self.chat_id, "（只显示前 %d 人）" % MAX_USERS_LISTED)
+        try:
+            self.tg.call("sendMessage", {"chat_id": self.chat_id, "text": text,
+                                         "reply_markup": json.dumps({"inline_keyboard": rows}, ensure_ascii=False)})
+        except fr.TGError:
+            pass
         self.replies += 1
+
+    def users_page_action(self, cq, data):
+        """v30：用户列表翻页（up:）和点某个用户进入确认页（uk:）。调用前已确认是管理员本人。"""
+        cqid = cq.get("id")
+        msg = cq.get("message") or {}
+        act, _, rest = data.partition(":")
+        if act == "up":
+            if rest == "noop":
+                self._answer(cqid, "")
+                return
+            try:
+                page = int(rest)
+            except ValueError:
+                page = 1
+            text, rows = self.build_users_page(page)
+            self._edit_owner_msg(msg, text, rows or None)
+            self._answer(cqid, "")
+            return
+        uid, _, ptxt = rest.partition(":")
+        try:
+            page = int(ptxt)
+        except ValueError:
+            page = 1
+        if not re.fullmatch(r"\d{1,20}", uid) or uid == owner_id():
+            self._answer(cqid, "无效操作。")
+            return
+        if uid not in authorized_ids(load_state() or {}):
+            self._answer(cqid, "该用户已不在授权名单中。")
+            text, rows = self.build_users_page(page)
+            self._edit_owner_msg(msg, text, rows or None)
+            return
+        name, uname = self._user_label(uid)
+        if name and uname:
+            who = "%s (@%s)" % (name, uname)
+        else:
+            who = name
+        if who:
+            text = "确认移除该用户的使用权限？\n👤 %s\nID %s" % (who, uid)
+        else:
+            text = "确认移除该用户的使用权限？\n👤 ID %s" % uid
+        rows = [[{"text": "🚫 确认移除", "callback_data": "kk:%s:%d" % (uid, page)},
+                 {"text": "↩️ 返回列表", "callback_data": "up:%d" % page}]]
+        self._edit_owner_msg(msg, text, rows)
+        self._answer(cqid, "")
 
     def admin_action(self, cq, data):
         """管理员按「同意 / 拒绝 / 踢除」。调用前已确认按键的人就是管理员本人。
@@ -3032,6 +3116,14 @@ class Bot:
         cqid = cq.get("id")
         msg = cq.get("message") or {}
         act, _, target = data.partition(":")
+        page = None
+        if act == "kk" and ":" in target:
+            # v30：新列表里的「🚫 确认移除」带页码 kk:<uid>:<page>；旧消息的 kk:<uid> 仍兼容
+            target, _, ptxt = target.partition(":")
+            try:
+                page = int(ptxt)
+            except ValueError:
+                page = 1
         if not re.fullmatch(r"\d{1,20}", target) or target == owner_id():
             self._answer(cqid, "无效操作。")
             return
@@ -3104,6 +3196,16 @@ class Bot:
         elif outcome == "rj_gone":
             self._answer(cqid, "这个申请已失效。")
             self._edit_owner_msg(msg, "⚠️ 申请已失效：" + base)
+        elif outcome == "kk_ok" and page is not None:
+            self._notify_user(target, "你的使用权限已被移除。", remove_keyboard=True)
+            self._answer(cqid, "已移除")
+            text, rows = self.build_users_page(page)  # 页码超出时自动回到最后一页；无人时显示空状态
+            self._edit_owner_msg(msg, text, rows or None)
+            log("已移除 1 个用户，当前授权用户 %d 人" % n_auth)
+        elif outcome == "kk_gone" and page is not None:
+            self._answer(cqid, "该用户已不在授权名单中。")
+            text, rows = self.build_users_page(page)
+            self._edit_owner_msg(msg, text, rows or None)
         elif outcome == "kk_ok":
             self._notify_user(target, "你的使用权限已被移除。", remove_keyboard=True)
             self._answer(cqid, "已踢除")
@@ -3173,9 +3275,12 @@ class Bot:
             self._answer(cqid)
             self.request_access(uid, frm)
             return
-        if data[:3] in ("ap:", "rj:", "kk:"):
+        if data[:3] in ("ap:", "rj:", "kk:", "up:", "uk:"):
             if role != "owner":
                 self._answer(cqid, "只有管理员可以操作。")
+                return
+            if data[:3] in ("up:", "uk:"):
+                self.users_page_action(cq, data)
                 return
             self.admin_action(cq, data)
             return
