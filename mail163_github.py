@@ -2871,10 +2871,10 @@ class Bot:
             # v20：按钮只显示邮箱地址，不再带「1. 」「2. 」编号；当前选中的邮箱前标 ✅
             mark = "✅ " if e == cur else ""
             rows.append([{"text": "%s%s" % (mark, e), "callback_data": "mb:" + account_key(e)}])
-        return "🔀 选择邮箱", rows  # v23：菜单文字只写「🔀 选择邮箱」，当前邮箱由按钮上的 ✅ 表示
+        return "📮 选择邮箱", rows  # v23：菜单文字只写「📮 选择邮箱」，当前邮箱由按钮上的 ✅ 表示
 
     def refresh_switch_menu(self, chat, msg):
-        """v23：就地更新原菜单消息的按钮（✅ 跟着移动），文字保持「🔀 选择邮箱」。
+        """v23：就地更新原菜单消息的按钮（✅ 跟着移动），文字保持「📮 选择邮箱」。
         点的就是当前邮箱、内容没变时，Telegram 返回「message is not modified」，直接忽略。"""
         mid = (msg or {}).get("message_id")
         if not isinstance(mid, int):
