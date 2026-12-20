@@ -4486,21 +4486,80 @@ def keep_latest_selected(state):
     return state
 
 
+TRANSIENT_ALERT_THRESHOLD = 3  # v28：连接类（非登录失败）错误连续达到这么多次才提醒
+
+
+def _acct_no(key):
+    keys = [account_key(e) for e, _c in ACCOUNTS]
+    return keys.index(key) + 1 if key in keys else 0
+
+
+def format_outage_duration(secs):
+    """v28：中断时长的中文写法：不到 1 分钟 / 约 N 分钟 / 约 N 小时 / 约 N 小时 M 分钟。"""
+    try:
+        secs = max(0.0, float(secs or 0))
+    except Exception:
+        secs = 0.0
+    if secs < 60:
+        return "不到 1 分钟"
+    if secs < 3600:
+        return "约 %d 分钟" % max(1, int(round(secs / 60.0)))
+    hours = int(secs // 3600)
+    mins = int(round((secs - hours * 3600) / 60.0))
+    if mins >= 60:
+        hours += 1
+        mins = 0
+    if mins == 0:
+        return "约 %d 小时" % hours
+    return "约 %d 小时 %d 分钟" % (hours, mins)
+
+
+def _has_fail_state(ast):
+    if not isinstance(ast, dict):
+        return False
+    try:
+        if int(ast.get("fail_count", 0) or 0) > 0:
+            return True
+    except Exception:
+        pass
+    return bool(ast.get("alert_active")) or bool(ast.get("down_since"))
+
+
 def handle_account_login_failure(state, key, addr, category):
-    log("错误：第 %d 个邮箱 %s" % ([account_key(e) for e, _c in ACCOUNTS].index(key) + 1, category))
+    """v28：记录该邮箱的连续失败；登录失败第 1 次就提醒，连接类错误连续 3 次才提醒。
+    提醒只发给管理员，同一轮故障期间仍按 ALERT_INTERVAL（6 小时）最多提醒一次。"""
+    n = _acct_no(key)
+    log("错误：第 %d 个邮箱 %s" % (n, category))
     accts = state.setdefault("accounts", {})
-    ast = accts.setdefault(key, {})
+    ast = accts.get(key)
+    if not isinstance(ast, dict):
+        ast = {}
+        accts[key] = ast
     now = time.time()
+    try:
+        cnt = int(ast.get("fail_count", 0) or 0)
+    except Exception:
+        cnt = 0
+    ast["fail_count"] = cnt + 1
+    if not ast.get("down_since"):
+        ast["down_since"] = now
+    login_fail = category == "邮箱登录失败"
+    if not login_fail and ast["fail_count"] < TRANSIENT_ALERT_THRESHOLD:
+        log("第 %d 个邮箱暂时连接失败（连续第 %d 次），正在自动重试，暂不提醒" % (n, ast["fail_count"]))
+        save_checker_state(state)
+        return
     last = float(ast.get("last_alert", 0) or 0)
     if now - last >= ALERT_INTERVAL:
         try:
             tg = tg_client()
-            hint = "请检查该邮箱的 163 授权码是否正确、IMAP 是否已开启；如果 163 提示异地登录，请到网页版邮箱确认。" \
-                if category == "邮箱登录失败" else "可能是网络或服务器暂时不可用，稍后会自动重试。"
-            if tg_send_text_kb(tg, SECRETS["TG_CHAT_ID"],
-                               "⚠️ 163邮箱转TG（GitHub 版）出错\n📮 邮箱：%s\n%s。\n%s\n该邮箱的同类提醒 6 小时内只发一次，其他邮箱不受影响。"
-                               % (addr, category, hint)):
+            if login_fail:
+                text = ("⚠️ 邮箱登录失败\n📮 %s\n"
+                        "请检查该邮箱的 163 授权码是否正确、IMAP 是否已开启；如果 163 提示异地登录，请到网页版邮箱确认。" % addr)
+            else:
+                text = "⚠️ %s\n📮 %s\n网络或服务器暂时不可用，正在自动重试，恢复后会通知你。" % (category, addr)
+            if tg_send_text_kb(tg, SECRETS["TG_CHAT_ID"], text):
                 ast["last_alert"] = now
+                ast["alert_active"] = True
                 log("已发送一次错误提醒到 Telegram")
             else:
                 log("错误提醒发送失败（Telegram）")
@@ -4508,6 +4567,42 @@ def handle_account_login_failure(state, key, addr, category):
             log("错误提醒发送失败（Telegram）")
     else:
         log("错误提醒在 6 小时内已发送过，本次不再发送")
+    save_checker_state(state)
+
+
+def handle_account_recovered(state, key, addr):
+    """v28：该邮箱本次检查成功。之前已发过故障提醒的，给管理员发恢复通知（发送成功才清除故障状态，
+    失败则保留 alert_active，下次检查成功时重试）；之前只是短暂失败、没提醒过的，静默清除。"""
+    accts = state.setdefault("accounts", {})
+    ast = accts.get(key)
+    if not _has_fail_state(ast):
+        return
+    n = _acct_no(key)
+    if ast.get("alert_active"):
+        now = time.time()
+        start = ast.get("down_since") or ast.get("last_alert") or now
+        try:
+            secs = now - float(start)
+        except Exception:
+            secs = 0
+        text = "✅ 邮箱已恢复连接\n📮 %s\n中断%s，已恢复正常监控（期间新邮件会自动补发）。" % (
+            addr, format_outage_duration(secs))
+        sent = False
+        try:
+            sent = bool(tg_send_text_kb(tg_client(), SECRETS["TG_CHAT_ID"], text))
+        except Exception:
+            sent = False
+        ast["fail_count"] = 0
+        if sent:
+            for k in ("alert_active", "down_since", "fail_count", "last_alert"):
+                ast.pop(k, None)
+            log("第 %d 个邮箱已恢复连接，已发送恢复通知" % n)
+        else:
+            log("第 %d 个邮箱已恢复连接，但恢复通知发送失败，下次检查成功时重试" % n)
+    else:
+        for k in ("fail_count", "down_since"):
+            ast.pop(k, None)
+        log("第 %d 个邮箱连接已恢复（之前未发送提醒）" % n)
     save_checker_state(state)
 
 
@@ -4562,9 +4657,15 @@ def check_account_once(state, tg, chat_id, first_check, account, had_accounts, r
         if not okg:
             if plan == "无法打开收件箱":
                 log("错误：无法打开收件箱")
+                handle_account_login_failure(state, key, addr, plan)  # v28：按连接类错误计入连续失败
                 return 4
             handle_account_login_failure(state, key, addr, plan)
             return 2
+        # v28：本次连接成功，处理之前的故障状态（恢复通知或静默清除）
+        try:
+            handle_account_recovered(state, key, addr)
+        except Exception as e:
+            log("提示：处理邮箱恢复状态出错（%s）" % type(e).__name__)
         uv, max_uid, mode = plan["uv"], plan["max_uid"], plan["mode"]
         to_send, sent_prev = plan["to_send"], plan["sent_prev"]
 
@@ -4583,6 +4684,11 @@ def check_account_once(state, tg, chat_id, first_check, account, had_accounts, r
         for i, uid in enumerate(sorted(to_send), 1):
             okf, raw = sess.run(lambda M, u=uid: fetch_cached(M, key, uv, u), wait)
             if not okf:
+                # v28：读取邮件时连接失败，也计入该邮箱的连续失败
+                try:
+                    handle_account_login_failure(state, key, addr, raw if isinstance(raw, str) and raw else "邮箱连接中断")
+                except Exception:
+                    pass
                 raise RuntimeError("fetch")
             if not raw:
                 failed += 1
