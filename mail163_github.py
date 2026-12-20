@@ -27,7 +27,7 @@ import gc
 import io
 import queue
 from datetime import datetime, timedelta, timezone
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from email.utils import parsedate_to_datetime
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -2128,7 +2128,7 @@ def authorized(upd, chat_id):
 # 状态丢失时名单为空，只有管理员能用（失败时关闭，不会误给陌生人权限）。
 
 PENDING_TTL = 7 * 24 * 3600        # 待审核申请 7 天后失效，对方可再次申请
-REJECT_COOLDOWN = 24 * 3600        # 被踢除后 24 小时内忽略对方的消息（v29：被拒绝的人可以马上再次申请）
+REJECT_COOLDOWN = 24 * 3600        # 旧版本的冷却时间（v31 起不再使用：被拒绝、被踢除的人都可以马上再次申请）
 MAX_PENDING = 30                   # 同时待审核的申请上限，防止被刷屏
 MAX_USERS_LISTED = 40
 USERS_PER_PAGE = 8                 # v30：用户管理列表每页人数
@@ -2174,6 +2174,44 @@ def selected_account_for(state, chat):
         if account_key(e) == sel:
             return (e, c)
     return ACCOUNTS[0]
+
+
+# v31：用户显示名缓存，只放在内存里，绝不写入 state.json
+USER_LABEL_CACHE = {}              # uid -> (name, uname, expires_at)
+USER_LABEL_LOCK = threading.Lock()
+USER_LABEL_TTL = 1800              # 30 分钟
+USER_LABEL_FAIL_TTL = 60           # getChat 失败时短暂缓存，避免每次点击都等待
+
+
+def _label_cache_get(uid):
+    with USER_LABEL_LOCK:
+        v = USER_LABEL_CACHE.get(str(uid))
+    if v and time.time() < v[2]:
+        return (v[0] or "", v[1] or "")
+    return None
+
+
+def _label_cache_put(uid, name, uname, ttl):
+    with USER_LABEL_LOCK:
+        USER_LABEL_CACHE[str(uid)] = (name, uname, time.time() + ttl)
+
+
+def remember_user_from(frm):
+    """v31：把收到的消息 / 按钮里的发送者名字记入内存缓存，用户管理列表就不必再查 getChat。"""
+    try:
+        if not isinstance(frm, dict) or frm.get("is_bot"):
+            return
+        fid = frm.get("id")
+        if not isinstance(fid, int):
+            return
+        n = display_name_of(frm)
+        name = "" if n == "(无名称)" else n
+        uname = str(frm.get("username") or "").strip()
+        if not name and not uname:
+            return
+        _label_cache_put(str(fid), name, uname, USER_LABEL_TTL)
+    except Exception:
+        pass
 
 
 def _clip_btn(label, limit=42):
@@ -2957,6 +2995,7 @@ class Bot:
 
     def request_access(self, uid, frm):
         """陌生人第一次说话 / 按按钮：通知管理员审核（每人同时只有一条待审核申请）。"""
+        remember_user_from(frm)
         now = time.time()
         with STATE_LOCK:
             st = load_state() or {}
@@ -2965,10 +3004,7 @@ class Bot:
             try:
                 if now - float(pend.get(uid, 0) or 0) < PENDING_TTL and uid in pend:
                     return  # 已在待审核，忽略重复
-                rv = rej.get(uid)
-                # v29：只有被踢除的人才有 24 小时冷却；被拒绝的人可以马上再次申请
-                if isinstance(rv, dict) and rv.get("why") == "kick" and now - float(rv.get("t", 0) or 0) < REJECT_COOLDOWN:
-                    return  # 刚被踢除，冷却期内忽略
+                # v31：被拒绝、被踢除的人都可以马上再次申请，不再有冷却
             except (TypeError, ValueError):
                 pass
             live = [k for k, v in pend.items() if isinstance(v, (int, float)) and now - float(v) < PENDING_TTL]
@@ -3007,6 +3043,9 @@ class Bot:
 
     def _user_label(self, uid):
         """v30：按需通过 getChat 获取显示名和用户名（不写入 state.json）。失败时返回空。"""
+        hit = _label_cache_get(uid)
+        if hit is not None:
+            return hit
         name, uname = "", ""
         try:
             info = self.tg.call("getChat", {"chat_id": uid})
@@ -3015,8 +3054,19 @@ class Bot:
                 name = "" if n == "(无名称)" else n
                 uname = str(info.get("username") or "").strip()
         except fr.TGError:
-            pass
+            _label_cache_put(uid, None, None, USER_LABEL_FAIL_TTL)
+            return "", ""
+        _label_cache_put(uid, name, uname, USER_LABEL_TTL)
         return name, uname
+
+    def _prefetch_user_labels(self, uids):
+        """v31：当前页里没有缓存的用户，同时并行查询 getChat（最多 8 个），冷启动一页只需一次往返时间。"""
+        misses = [u for u in uids if _label_cache_get(u) is None]
+        if len(misses) == 1:
+            self._user_label(misses[0])
+        elif len(misses) >= 2:
+            with ThreadPoolExecutor(max_workers=min(8, len(misses))) as ex:
+                list(ex.map(self._user_label, misses))
 
     def build_users_page(self, page=1):
         """v30：单条消息的用户管理列表，每页 USERS_PER_PAGE 人，返回 (文字, 按钮行)。"""
@@ -3031,6 +3081,7 @@ class Bot:
             page = 1
         page = max(1, min(page, pages))
         page_ids = ids[(page - 1) * USERS_PER_PAGE: page * USERS_PER_PAGE]
+        self._prefetch_user_labels(page_ids)
         rows = []
         for uid in page_ids:
             # 只查询当前页的用户，用户多时也不会大量请求 Telegram
@@ -3050,6 +3101,7 @@ class Bot:
                 {"text": "下一页 ➡️", "callback_data": "up:%d" % (page + 1)} if page < pages
                 else {"text": "·", "callback_data": "up:noop"},
             ])
+        rows.append([{"text": "✖️ 关闭", "callback_data": "up:close"}])  # v31
         return "👥 已授权用户（共 %d 人）\n点击下方用户可移除使用权限：" % total, rows
 
     def show_users(self):
@@ -3072,6 +3124,15 @@ class Bot:
         msg = cq.get("message") or {}
         act, _, rest = data.partition(":")
         if act == "up":
+            if rest == "close":
+                # v31：删除这条用户管理消息；删不掉（例如超过 48 小时）就改成「已关闭」并去掉按钮
+                self._answer(cqid, "")
+                mid = msg.get("message_id")
+                try:
+                    self.tg.call("deleteMessage", {"chat_id": self.chat_id, "message_id": mid})
+                except fr.TGError:
+                    self._edit_owner_msg(msg, "已关闭")
+                return
             if rest == "noop":
                 self._answer(cqid, "")
                 return
@@ -3165,7 +3226,7 @@ class Bot:
                 if target in auth:
                     auth.pop(target, None)
                     usel.pop(target, None)
-                    rej[target] = {"t": now, "why": "kick"}  # v29：被踢除仍进入 24 小时冷却，避免被踢后立刻刷申请
+                    rej.pop(target, None)  # v31：被踢除的人也可以马上再次申请，不设冷却
                     st.update({"authorized": auth, "user_selected": usel, "rejected": rej})
                     save_state(st)
                     outcome, n_auth = "kk_ok", len(auth)
@@ -3223,6 +3284,8 @@ class Bot:
             return
         chat = msg.get("chat") or {}
         frm = msg.get("from") or {}
+        if chat.get("type") == "private":
+            remember_user_from(frm)
         cid = chat.get("id")
         # 只处理私聊；群组、频道一律忽略
         if chat.get("type") != "private" or not isinstance(cid, int) or frm.get("id") != cid or frm.get("is_bot"):
@@ -3259,6 +3322,8 @@ class Bot:
     def handle_callback(self, cq):
         data = str(cq.get("data") or "")
         frm = cq.get("from") or {}
+        if ((cq.get("message") or {}).get("chat") or {}).get("type") == "private":
+            remember_user_from(frm)
         msg = cq.get("message") or {}
         chat = msg.get("chat") or {}
         fid = frm.get("id")
