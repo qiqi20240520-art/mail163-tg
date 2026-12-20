@@ -741,6 +741,8 @@ def _v20_send_text(tg, chat_id, text, ents):
 
 
 # ---------------- v24/v25：交易流水证明（非电子回单）提醒 ----------------
+# v26：非官方发件人提醒（可疑 / 未验证）
+SPOOF_LINE = "🚨 非支付宝官方邮箱"  # v26：非官方发件人提醒
 STATEMENT_LINE = "⚠️ 交易流水证明，非电子回单"  # v25：新措辞
 _STMT_FILE_WORDS = ("支付宝交易明细", "交易流水证明")
 _STMT_TEXT_WORD = "交易流水证明"
@@ -809,6 +811,9 @@ def send_recent_mail(tg, chat_id, idx, raw, img_dir, tess, lang, uid=None):
         if other_hit:
             # v19：主题/正文/附件名/ZIP 命中，按一封「相符」计入汇总（不记录名字或内容）
             PAYER_COUNTS["相符"] = PAYER_COUNTS.get("相符", 0) + 1
+    # v26：验证结果不是「官方」（可疑 / 未验证）时，在折叠块之外、紧跟主题显示一行提醒
+    if verdict != "官方":
+        text += "\n" + SPOOF_LINE
     # v24：交易流水证明（非电子回单）提醒，紧跟主题，位于折叠块之外
     try:
         stmt = is_statement_mail(msg)
