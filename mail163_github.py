@@ -29,6 +29,7 @@ import queue
 from datetime import datetime, timedelta, timezone
 from concurrent.futures import Future, ThreadPoolExecutor
 from email.utils import parsedate_to_datetime
+import html as _html_mod
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fetch_recent as fr  # noqa: E402  复用 v7 的解码、官方验证、OCR、Telegram 发送代码
@@ -691,6 +692,69 @@ def _v20_sender_addr(from_raw):
     return (fr.dec(from_raw) or "(未知)").replace("\n", " ").replace("\r", " ").strip() or "(未知)"
 
 
+BODY_MAX_CHARS = 500
+
+
+def _decode_part_text(part):
+    try:
+        payload = part.get_payload(decode=True) or b""
+    except Exception:
+        return ""
+    cs = (part.get_content_charset() or "").strip().lower()
+    cands = []
+    if cs:
+        cands.append(cs)
+    cands += ["utf-8", "gb18030", "latin1"]
+    for c in cands:
+        try:
+            return payload.decode(c)
+        except (LookupError, UnicodeDecodeError):
+            continue
+    return payload.decode("utf-8", "replace")
+
+
+def _html_to_text(h):
+    h = re.sub(r"(?is)<(style|script|head)\b[^>]*>.*?</\1\s*>", " ", h)
+    h = re.sub(r"(?is)<!--.*?-->", " ", h)
+    h = re.sub(r"(?is)<br\b[^>]*>", "\n", h)
+    h = re.sub(r"(?is)</(p|div|li|tr|h[1-6])\s*>", "\n", h)
+    h = re.sub(r"(?s)<[^>]*>", "", h)
+    return _html_mod.unescape(h)
+
+
+def _clean_body(t):
+    t = t.replace("\r\n", "\n").replace("\r", "\n").replace("\u00a0", " ")
+    t = "\n".join(ln.rstrip() for ln in t.split("\n"))
+    t = re.sub(r"\n{3,}", "\n\n", t)
+    return t.strip()
+
+
+def extract_plain_body(msg, max_chars=BODY_MAX_CHARS):
+    """v32：无附件邮件的正文纯文字。先取 text/plain，没有再把 text/html 转成文字。"""
+    plain, htm = [], []
+    try:
+        for part in msg.walk():
+            if part.is_multipart():
+                continue
+            ctype = part.get_content_type()
+            if ctype not in ("text/plain", "text/html"):
+                continue
+            disp = (part.get_content_disposition() or "").lower()
+            if disp == "attachment" or part.get_filename():
+                continue
+            (plain if ctype == "text/plain" else htm).append(_decode_part_text(part))
+    except Exception:
+        return ""
+    body = _clean_body("\n".join(plain))
+    if not body and htm:
+        body = _clean_body("\n".join(_html_to_text(h) for h in htm))
+    if not body:
+        return ""
+    if len(body) > max_chars:
+        body = body[:max_chars].rstrip() + "…"
+    return body
+
+
 def plan_b_text(msg, raw, uid, verdict, reason):
     """v22 做法一精简版：返回 (文字, 主题行, 折叠块起始字符位置)。
     折叠块之外（默认可见）：只有第 1 行 主题（加粗）；
@@ -842,7 +906,6 @@ def send_recent_mail(tg, chat_id, idx, raw, img_dir, tess, lang, uid=None):
     # v22：折叠详情放在最后，付款方提醒（如有）留在折叠块之外
     text += "\n" + quote
     quote_start = len(text) - len(quote)
-    ents = plan_b_entities(text, subj, quote_start)
 
     # 预先判断第 1 个会被发出的媒体：图片在前，非图片附件在后（与 v19 顺序一致）
     imgs = extract_images(msg, idx, img_dir)
@@ -857,6 +920,17 @@ def send_recent_mail(tg, chat_id, idx, raw, img_dir, tess, lang, uid=None):
                 break
             first_kind = "skip"  # 第 1 个附件过大或为空：退回文字消息
             break
+    # v32：完全没有图片、也没有任何附件的邮件，把正文放进折叠块（4 行信息之后，空一行）
+    if not imgs and not atts:
+        try:
+            body = extract_plain_body(msg)
+        except Exception:
+            body = ""
+        if body:
+            cand = text + "\n\n" + body
+            if u16len(cand) <= fr.TG_MSG_LIMIT:
+                text = cand
+    ents = plan_b_entities(text, subj, quote_start)
     merge = first_kind in ("photo", "doc") and u16len(text) <= fr.TG_CAPTION_LIMIT
 
     fb_info = {"text": text, "entities": ents}
@@ -2400,6 +2474,10 @@ def play_ops(tg, chat, rend):
     for op in rend.ops:
         d = {"chat_id": chat}
         d.update(op["data"])
+        # v32：录制时用的是占位 chat_id，底部键盘被固定成普通用户的 2 个按钮；
+        # 重放时按真正的接收者重新选择键盘（管理员 3 个按钮），内联按钮不受影响。
+        if "reply_markup" in d and "inline_keyboard" not in str(d["reply_markup"]):
+            d["reply_markup"] = json.dumps(keyboard_for(chat), ensure_ascii=False)
         files = {k: (n, io.BytesIO(b)) for k, (n, b) in op["files"].items()} or None
         try:
             tg.call(op["method"], d, files=files, timeout=op["timeout"])
