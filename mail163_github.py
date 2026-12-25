@@ -10,6 +10,7 @@ v15：官方验证只认准 service@mail.alipay.com。
 v17：/find 全信箱扫描，可跨轮接续，/stopfind 可停止。
 v19：付款方实名提醒同时检查主题、正文、附件名、PDF 和 ZIP；命中只加提醒，照常转发。
 v33：回单流水号查重与回单内容一致性提醒（只加提醒，照常转发）。
+v34：版本更新后给管理员发一次「🆕 机器人已更新」提示，点「查看更新版本」弹出更新内容，提示随即删除。
 v14：互不干扰、同步发送——每个人一条独立线路同时处理；每个邮箱保持一条常驻 IMAP 连接（断线自动重连）。"""
 import email
 import imaplib
@@ -36,6 +37,36 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fetch_recent as fr  # noqa: E402  复用 v7 的解码、官方验证、OCR、Telegram 发送代码
 
 STATE_DIR = os.environ.get("STATE_DIR", ".state")
+
+# ---------------- v34：版本更新弹窗提醒（只发给管理员，每个版本只提醒一次） ----------------
+# 以后更新版本时，只需要改下面两个常量：版本号和更新内容。
+# 弹窗文字（answerCallbackQuery 的 text）最多 200 个字符，超出会被 Telegram 拒绝，所以会自动截断。
+APP_VERSION = "v34"
+APP_CHANGELOG = """已更新到 v34
+
+本次更新内容：
+• 新增版本更新弹窗提醒（仅管理员可见，点完自动删掉提示）
+• 包含 v33 电子回单重复与内容一致性核对"""
+UPDATE_POPUP_LIMIT = 200          # Telegram answerCallbackQuery.text 上限
+UPDATE_NOTICE_TEXT = "🆕 机器人已更新"
+UPDATE_NOTICE_BUTTON = "查看更新版本"
+UPDATE_CALLBACK_PREFIX = "ver_ack:"
+
+
+def _u16_units(t):
+    return len(str(t).encode("utf-16-le")) // 2
+
+
+def update_popup_text(changelog=None):
+    """生成弹窗文字；超过 200 个字符（按字符数和 UTF-16 长度都算）时截成前 195 个字符左右再加「…」。"""
+    text = APP_CHANGELOG if changelog is None else str(changelog)
+    if len(text) <= UPDATE_POPUP_LIMIT and _u16_units(text) <= UPDATE_POPUP_LIMIT:
+        return text
+    keep = UPDATE_POPUP_LIMIT - 5
+    out = text[:keep]
+    while out and (len(out) > keep or _u16_units(out) > keep):
+        out = out[:-1]
+    return out.rstrip() + "…"
 
 
 # ---------------- v15：官方验证只认准 service@mail.alipay.com ----------------
@@ -3717,10 +3748,12 @@ class Bot:
 
     # ---------- v13：权限 ----------
 
-    def _answer(self, cqid, text=None):
+    def _answer(self, cqid, text=None, show_alert=False, limit=190):
         data = {"callback_query_id": cqid}
         if text:
-            data["text"] = text[:190]
+            data["text"] = text[:limit]
+        if show_alert:
+            data["show_alert"] = "true"
         try:
             self.tg.call("answerCallbackQuery", data)
         except fr.TGError:
@@ -4086,8 +4119,42 @@ class Bot:
         else:
             self.reply_recent5(uid)
 
+    def handle_version_ack(self, cq):
+        """v34：管理员点「查看更新版本」：弹出更新内容（弹窗），并删掉「🆕 机器人已更新」提示。
+        只看 callback_data 前缀，重启后的运行里点旧提示也能正常处理。"""
+        cqid = cq.get("id")
+        frm = cq.get("from") or {}
+        msg = cq.get("message") if isinstance(cq.get("message"), dict) else {}
+        chat = msg.get("chat") if isinstance(msg.get("chat"), dict) else {}
+        fid = frm.get("id")
+        owner = owner_id()
+        is_owner = (isinstance(fid, int) and bool(owner) and str(fid) == owner
+                    and not frm.get("is_bot")
+                    and (not chat or (chat.get("type") == "private" and str(chat.get("id")) == owner)))
+        if not is_owner:
+            self._answer(cqid)  # 非管理员：静默应答，不弹窗、不删除
+            return
+        self._answer(cqid, update_popup_text(), show_alert=True, limit=UPDATE_POPUP_LIMIT)
+        mid = msg.get("message_id")
+        if isinstance(mid, int):
+            try:
+                self.tg.call("deleteMessage", {"chat_id": owner, "message_id": mid})
+            except Exception:  # noqa: BLE001
+                pass
+
+            def _clear(st, mid=mid):
+                if _update_notice_msg_id(st) == mid:
+                    st.pop("update_notice_msg_id", None)
+            try:
+                update_state(_clear)
+            except Exception:  # noqa: BLE001
+                pass
+
     def handle_callback(self, cq):
         data = str(cq.get("data") or "")
+        if data.startswith(UPDATE_CALLBACK_PREFIX):
+            self.handle_version_ack(cq)
+            return
         frm = cq.get("from") or {}
         if ((cq.get("message") or {}).get("chat") or {}).get("type") == "private":
             remember_user_from(frm)
@@ -4349,6 +4416,62 @@ def send_one_mail_kb(tg, chat_id, idx, raw, img_dir, tess, lang, uid=None):
     return send_recent_mail(tg, chat_id, idx, raw, img_dir, tess, lang, uid)
 
 
+def _update_notice_msg_id(st):
+    v = (st or {}).get("update_notice_msg_id")
+    try:
+        v = int(v)
+    except (TypeError, ValueError):
+        return None
+    return v if v > 0 else None
+
+
+def maybe_send_update_notice(tg, chat_id):
+    """v34：版本号和 state.json 里记录的 notified_version 不同时，只给管理员发一条
+    「🆕 机器人已更新」提示（带一个内联按钮）。发送成功才记录版本号和提示消息 ID，
+    失败则不记录，下次运行再试。返回是否本次发送了提示。"""
+    owner = owner_id()
+    if not owner or str(chat_id) != owner:
+        return False
+    with STATE_LOCK:
+        st = load_state() or {}
+        if st.get("notified_version") == APP_VERSION:
+            return False
+        old_mid = _update_notice_msg_id(st)
+    if old_mid is not None:
+        # 上一个版本的提示还没点：尽量删掉，删不掉（已删、过期）也继续
+        try:
+            tg.call("deleteMessage", {"chat_id": owner, "message_id": old_mid})
+        except Exception:  # noqa: BLE001
+            pass
+    data = {
+        "chat_id": owner,
+        "text": UPDATE_NOTICE_TEXT,
+        "reply_markup": json.dumps({"inline_keyboard": [[{"text": UPDATE_NOTICE_BUTTON,
+                                                          "callback_data": UPDATE_CALLBACK_PREFIX + APP_VERSION}]]},
+                                   ensure_ascii=False),
+    }
+    try:
+        res = tg.call("sendMessage", data)
+    except Exception as e:  # noqa: BLE001
+        log("提示：版本更新提示发送失败（%s），下次运行重试" % type(e).__name__)
+        return False
+    mid = res.get("message_id") if isinstance(res, dict) else None
+    try:
+        mid = int(mid)
+    except (TypeError, ValueError):
+        mid = None
+
+    def _mark(st):
+        st["notified_version"] = APP_VERSION
+        if mid is not None and mid > 0:
+            st["update_notice_msg_id"] = mid
+        else:
+            st.pop("update_notice_msg_id", None)
+    update_state(_mark)
+    log("已向管理员发送一次版本更新提示（%s）" % APP_VERSION)
+    return True
+
+
 def main_loop():
     import signal
     fr.setup_stdout()
@@ -4394,6 +4517,10 @@ def main_loop():
     limited = LimitedTG(tg_client())
     tg = GuardTG(limited)
     bot = Bot(tg, chat_id)
+    try:
+        maybe_send_update_notice(tg, chat_id)
+    except Exception as e:  # noqa: BLE001
+        log("提示：版本更新提示处理出错（%s）" % type(e).__name__)
     stop = threading.Event()
     box = {"rc": 0, "checks": 0}
     for acct in ACCOUNTS:
