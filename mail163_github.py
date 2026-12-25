@@ -9,6 +9,7 @@ v13：多人使用——管理员（TG_CHAT_ID）审核同意后，其他人才�
 v15：官方验证只认准 service@mail.alipay.com。
 v17：/find 全信箱扫描，可跨轮接续，/stopfind 可停止。
 v19：付款方实名提醒同时检查主题、正文、附件名、PDF 和 ZIP；命中只加提醒，照常转发。
+v33：回单流水号查重与回单内容一致性提醒（只加提醒，照常转发）。
 v14：互不干扰、同步发送——每个人一条独立线路同时处理；每个邮箱保持一条常驻 IMAP 连接（断线自动重连）。"""
 import email
 import imaplib
@@ -866,6 +867,691 @@ def is_statement_mail(msg):
 
 
 
+# ---------------- v33：回单重复与内容一致性提醒 ----------------
+# 只加提醒，照常转发邮件和附件。state.json 里只保存流水号、邮件、金额、付款方、收款方的哈希和时间，
+# 不保存原始流水号或姓名。
+
+RECEIPT_HIST_KEY = "receipt_hist"
+RECEIPT_MAX_SERIALS = 3000      # 最多记住多少个流水号
+RECEIPT_MAX_OCC = 20           # 每个流水号最多记住多少次出现
+RECEIPT_DUP_LINE = "⚠️ 疑似重复回单：这个流水号之前出现过"
+RECEIPT_DUP_DIFF_LINE = "⚠️ 同一流水号内容不一致"
+RECEIPT_INCONS_LINE = "⚠️ 回单内容不一致"
+RECEIPT_UPPER_DIFF_LINE = "⚠️ 回单内容不一致：大写金额与小写金额不一致"
+RECEIPT_NO_SERIAL_LINE = "❔ 未能读取交易流水号，无法核对是否重复"
+RECEIPT_UNSURE_LINE = "❔ 回单内容未能确认"
+
+_CN_DIGITS = {"零": 0, "〇": 0, "壹": 1, "贰": 2, "貳": 2, "叁": 3, "參": 3, "肆": 4, "伍": 5,
+              "陆": 6, "陸": 6, "柒": 7, "捌": 8, "玖": 9}
+_CN_UNITS = {"拾": 10, "佰": 100, "仟": 1000, "十": 10, "百": 100, "千": 1000}
+_CN_AMOUNT_CHARS = "".join(_CN_DIGITS) + "".join(_CN_UNITS) + "万萬亿億圆元角分整正"
+_CN_AMOUNT_RE = "[%s]+" % _CN_AMOUNT_CHARS
+
+_RC_SERIAL_LABELS = (("交易流水号", 0), ("支付宝流水号", 1), ("流水号", 2), ("商家订单号", 4), ("订单号", 3))
+_RC_SERIAL_RE = re.compile(r"(交易流水号|支付宝流水号|商家订单号|流水号|订单号)\s*[:：]?\s*([0-9A-Za-z][0-9A-Za-z\-]{5,63})(?![0-9A-Za-z\-])")
+_RC_SERIAL_NEXT_RE = re.compile(r"^\s*([0-9A-Za-z][0-9A-Za-z\-]{5,63})\s*$")
+_RC_AMT_LOW_LABEL_RE = re.compile(
+    r"(?:小写金额|金额\s*[（(]\s*小写\s*[）)]|小写)\s*[:：]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*([0-9][0-9,，]*(?:\.[0-9]{1,2})?)")
+_RC_AMT_PLAIN_RE = re.compile(
+    r"(?<![小大写])金\s*额\s*[:：]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*([0-9][0-9,，]*(?:\.[0-9]{1,2})?)(?![0-9])")
+_RC_AMT_UP_LABEL_RE = re.compile(
+    r"(?:大写金额|金额\s*[（(]\s*大写\s*[）)]|大写)\s*[:：]?\s*(?:人民币)?\s*(" + _CN_AMOUNT_RE + ")")
+_RC_AMT_PLAIN_UP_RE = re.compile(r"(?<![小大写])金\s*额\s*[:：]?\s*(?:人民币)?\s*(" + _CN_AMOUNT_RE + ")")
+_RC_TIME_RE = re.compile(
+    r"(付款时间|交易时间|支付时间|转账时间|创建时间|交易日期)\s*[:：]?\s*"
+    r"(\d{4})\s*[-/年.]\s*(\d{1,2})\s*[-/月.]\s*(\d{1,2})\s*日?"
+    r"(?:\s*(\d{1,2})\s*[:：]\s*(\d{2})(?:\s*[:：]\s*(\d{2}))?)?")
+_RC_NAME_STOP_RE = re.compile(r"账\s*号|账户类型|开户机构|开户行|金\s*额|付款方|收款方|流水号|订单号|时间|大写|小写")
+
+
+def _rc_norm(t):
+    import unicodedata
+    return unicodedata.normalize("NFKC", t or "").replace("\u3000", " ")
+
+
+def _rc_hash(s):
+    return hashlib.sha256(("v33|" + s).encode("utf-8")).hexdigest()[:24]
+
+
+def cn_amount_to_cents(s):
+    """中文大写金额 → 分（整数）。无法确定时返回 None。"""
+    s = re.sub(r"\s+", "", _rc_norm(s))
+    s = s.replace("人民币", "")
+    if s.endswith(("整", "正")):
+        s = s[:-1]
+    if not s or not any(c in _CN_DIGITS or c in _CN_UNITS for c in s):
+        return None
+    m = re.match(r"^([^圆元]*)(?:[圆元](.*))?$", s)
+    if not m:
+        return None
+    ip, fp = m.group(1), m.group(2)
+    if m.group(2) is None and ("角" in s or "分" in s):
+        # 没有「元」：例如「伍角」
+        if re.match(r"^[零〇]?[角分]", s) or re.match(r"^[" + "".join(_CN_DIGITS) + "][角分]", s):
+            ip, fp = "", s
+        else:
+            return None
+    fp = fp or ""
+
+    def sect(t):
+        total, num, seen = 0, None, False
+        for ch in t:
+            if ch in _CN_DIGITS:
+                if num not in (None, 0) and _CN_DIGITS[ch] != 0:
+                    return None  # 两个数字相连，无法确定
+                num = _CN_DIGITS[ch]
+                seen = True
+            elif ch in _CN_UNITS:
+                if num is None:
+                    if _CN_UNITS[ch] == 10 and not seen:
+                        num = 1  # 「拾元」
+                    else:
+                        return None
+                total += num * _CN_UNITS[ch]
+                num = None
+                seen = True
+            else:
+                return None
+        return total + (num or 0)
+
+    total = 0
+    if ip:
+        parts = re.split(r"[亿億]", ip)
+        if len(parts) > 2:
+            return None
+        if len(parts) == 2:
+            hi = parts[0]
+            v = 0
+            wp = re.split(r"[万萬]", hi)
+            if len(wp) > 2:
+                return None
+            for i, p in enumerate(wp):
+                x = sect(p) if p else 0
+                if x is None:
+                    return None
+                v = v * 10000 + x if len(wp) == 2 else x
+            if len(wp) == 1 and not wp[0]:
+                return None
+            total += v * 100000000
+            ip = parts[1]
+        wp = re.split(r"[万萬]", ip)
+        if len(wp) > 2:
+            return None
+        if len(wp) == 2:
+            a = sect(wp[0]) if wp[0] else None
+            b = sect(wp[1]) if wp[1] else 0
+            if a is None or b is None:
+                return None
+            total += a * 10000 + b
+        elif ip:
+            x = sect(ip)
+            if x is None:
+                return None
+            total += x
+    cents = total * 100
+    if fp:
+        fm = re.fullmatch(r"(?:([" + "".join(_CN_DIGITS) + r"])角)?(?:零)?(?:([" + "".join(_CN_DIGITS) + r"])分)?", fp)
+        if not fm or (fm.group(1) is None and fm.group(2) is None):
+            return None
+        if fm.group(1):
+            cents += _CN_DIGITS[fm.group(1)] * 10
+        if fm.group(2):
+            cents += _CN_DIGITS[fm.group(2)]
+    return cents
+
+
+def _rc_digit_cents(s):
+    s = (s or "").replace(",", "").replace("，", "")
+    m = re.fullmatch(r"(\d+)(?:\.(\d{1,2}))?", s)
+    if not m:
+        return None
+    frac = (m.group(2) or "").ljust(2, "0")
+    return int(m.group(1)) * 100 + int(frac)
+
+
+def _rc_money(cents):
+    return "%d.%02d" % (cents // 100, cents % 100)
+
+
+def _rc_amounts(text):
+    """返回 (小写金额分列表, 大写金额原文列表)。"""
+    low, up = [], []
+    spans = []
+    for mm in _RC_AMT_LOW_LABEL_RE.finditer(text):
+        c = _rc_digit_cents(mm.group(1))
+        if c is not None:
+            low.append(c)
+        spans.append(mm.span())
+    for mm in _RC_AMT_PLAIN_RE.finditer(text):
+        if any(a <= mm.start() < b for a, b in spans):
+            continue
+        c = _rc_digit_cents(mm.group(1))
+        if c is not None:
+            low.append(c)
+    for mm in _RC_AMT_UP_LABEL_RE.finditer(text):
+        up.append(mm.group(1))
+        spans.append(mm.span())
+    for mm in _RC_AMT_PLAIN_UP_RE.finditer(text):
+        if any(a <= mm.start() < b for a, b in spans):
+            continue
+        up.append(mm.group(1))
+    return low, up
+
+
+def _rc_serials(text):
+    """返回 [(优先级, 流水号)]。"""
+    out = []
+    lines = text.splitlines()
+    pri = dict(_RC_SERIAL_LABELS)
+    for i, line in enumerate(lines):
+        hits = list(_RC_SERIAL_RE.finditer(line))
+        for mm in hits:
+            out.append((pri[mm.group(1)], mm.group(2).upper()))
+        if not hits:
+            mm = re.search(r"(交易流水号|支付宝流水号|商家订单号|流水号|订单号)\s*[:：]?\s*$", line)
+            if mm and i + 1 < len(lines):
+                nx = _RC_SERIAL_NEXT_RE.match(lines[i + 1])
+                if nx and re.search(r"\d", nx.group(1)):
+                    out.append((pri[mm.group(1)], nx.group(1).upper()))
+    return out
+
+
+def _rc_pick_serial(serials):
+    """选最优先的一类流水号。返回 (流水号或 None, 同类是否出现多个不同值)。"""
+    if not serials:
+        return None, False
+    best = min(p for p, _v in serials)
+    vals = []
+    for p, v in serials:
+        if p == best and v not in vals:
+            vals.append(v)
+    return vals[0], len(vals) > 1
+
+
+def _rc_names(text):
+    """返回 (付款方列表, 收款方列表)。
+    支付宝真实回单里「付款方 / 收款方」标签印在该区块中间一行（区块的账户名在标签上方）；
+    也兼容标签在账户名上方（标签在前）或与账户名同一行的排版。"""
+    lines = text.splitlines()
+    names = []   # [line_index, name, side or None]
+    labels = []  # (line_index, side)
+    for i, line in enumerate(lines):
+        for mm in re.finditer(r"付\s*款\s*方", line):
+            labels.append((i, "p"))
+        for mm in re.finditer(r"收\s*款\s*方", line):
+            labels.append((i, "r"))
+        for mm in re.finditer(r"账\s*户\s*名|户\s*名", line):
+            if mm.group(0).replace(" ", "") == "户名" and mm.start() > 0 and line[mm.start() - 1] == "账":
+                continue
+            rest = re.sub(r"^\s*[:：]?\s*", "", line[mm.end():])
+            name = re.split(r"\s{2,}", rest.strip())[0].strip() if rest.strip() else ""
+            if not name:
+                for j in range(i + 1, min(i + 3, len(lines))):
+                    cand = lines[j].strip()
+                    if cand and not re.search(r"账|付\s*款|收\s*款", cand):
+                        name = re.split(r"\s{2,}", cand)[0].strip()
+                        break
+            name = _RC_NAME_STOP_RE.split(name)[0].strip() if name else ""
+            side = None
+            pre = line[:mm.start()]
+            if re.search(r"付\s*款\s*方", pre):
+                side = "p"
+            elif re.search(r"收\s*款\s*方", pre):
+                side = "r"
+            names.append([i, name, side])
+    # 排版判断：第一个「付款方/收款方」标签出现在第一个账户名之前 → 标签在前；否则 → 标签在区块中间
+    label_first = True
+    if names and labels:
+        label_first = min(l for l, _s in labels) < names[0][0]
+    elif names and not labels:
+        label_first = True
+    n = len(names)
+    for k, ent in enumerate(names):
+        if ent[2] is not None:
+            continue
+        li = ent[0]
+        nxt = names[k + 1][0] if k + 1 < n else len(lines)
+        prv = names[k - 1][0] if k > 0 else -1
+        if not label_first:
+            # 标签在本账户名之后、下一个账户名之前（支付宝真实排版）
+            after = [sd for (lj, sd) in labels if li < lj < nxt]
+            if after:
+                ent[2] = after[0]
+                continue
+        # 标签在上一个账户名之后、本账户名之前或同一行
+        before = [sd for (lj, sd) in labels if prv < lj <= li]
+        if before:
+            ent[2] = before[-1]
+            continue
+        if label_first and k > 0 and names[k - 1][2]:
+            # 没有自己的标签时，按出现顺序推断另一方
+            ent[2] = "r" if names[k - 1][2] == "p" else "p"
+    payers, payees = [], []
+    for _li, name, side in names:
+        if not name or side is None or not re.search(r"[\u4e00-\u9fffA-Za-z*＊]", name):
+            continue
+        lst = payers if side == "p" else payees
+        if name not in lst:
+            lst.append(name)
+    return payers, payees
+
+
+def _rc_times(text):
+    out = []
+    for mm in _RC_TIME_RE.finditer(text):
+        y, mo, d = int(mm.group(2)), int(mm.group(3)), int(mm.group(4))
+        if not (1 <= mo <= 12 and 1 <= d <= 31):
+            continue
+        if mm.group(5) is not None:
+            hh, mi = int(mm.group(5)), int(mm.group(6))
+            ss = int(mm.group(7)) if mm.group(7) is not None else None
+            if hh > 23 or mi > 59 or (ss is not None and ss > 59):
+                continue
+            out.append((y, mo, d, hh, mi, ss))
+        else:
+            out.append((y, mo, d, None, None, None))
+    return out
+
+
+def _rc_time_str(t):
+    s = "%04d-%02d-%02d" % t[:3]
+    if t[3] is not None:
+        s += " %02d:%02d" % (t[3], t[4])
+        if t[5] is not None:
+            s += ":%02d" % t[5]
+    return s
+
+
+def _rc_time_eq(a, b):
+    if a[:3] != b[:3]:
+        return False
+    if a[3] is None or b[3] is None:
+        return True
+    if a[3:5] != b[3:5]:
+        return False
+    if a[5] is None or b[5] is None:
+        return True
+    return a[5] == b[5]
+
+
+def _rc_name_key(n):
+    return _norm_name(n).casefold()
+
+
+def _rc_pdf_read(payload):
+    """返回 (文字, 是否来自 OCR, 是否读到文字)。"""
+    tess, lang = ocr_conf()
+    fd, path = tempfile.mkstemp(suffix=".pdf", prefix="rcpt_")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
+        rc, out, err = _run(["pdftotext", "-layout", path, "-"])
+        t1 = out.decode("utf-8", "replace") if rc == 0 else ""
+        if len(re.sub(r"\s+", "", t1)) >= 20:
+            return _rc_norm(t1), False, True
+        rc2, out2, _ = _run(["pdftotext", path, "-"])
+        t2 = out2.decode("utf-8", "replace") if rc2 == 0 else ""
+        if len(re.sub(r"\s+", "", t2)) >= 20:
+            return _rc_norm(t2), False, True
+        texts, _err = pdf_texts(path, tess, lang, allow_ocr=True)
+    finally:
+        try:
+            os.remove(path)
+        except Exception:
+            pass
+    ocr = [t for t in texts[2:]] if len(texts) > 2 else []
+    if ocr and re.sub(r"\s+", "", "".join(ocr)):
+        return _rc_norm("\n".join(ocr)), True, True
+    base = "\n".join(texts) if texts else (t1 or t2)
+    return _rc_norm(base), False, bool(re.sub(r"\s+", "", base))
+
+
+def _rc_zip_pdfs(data, depth=0):
+    import zipfile
+    out = []
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(data))
+    except Exception:
+        return out
+    total = 0
+    try:
+        for k, info in enumerate(zf.infolist()):
+            if k >= ZIP_MAX_ENTRIES:
+                break
+            if info.is_dir() or info.file_size > ZIP_MAX_MEMBER_BYTES:
+                continue
+            total += info.file_size
+            if total > ZIP_MAX_TOTAL_BYTES:
+                break
+            try:
+                blob = zf.read(info)
+            except Exception:
+                continue
+            nm = info.filename or ""
+            if blob[:5] == b"%PDF-" or nm.lower().endswith(".pdf"):
+                out.append((nm, blob))
+            elif depth < 1 and blob[:2] == b"PK":
+                out.extend(_rc_zip_pdfs(blob, depth + 1))
+    finally:
+        zf.close()
+    return out
+
+
+def _rc_mail_pdfs(msg):
+    out = []
+    for fn, payload in extract_attachments(msg):
+        if not payload:
+            if (fn or "").lower().endswith(".pdf"):
+                out.append((fn, b""))
+            continue
+        if len(payload) > DOC_LIMIT:
+            continue
+        if is_pdf(fn, payload):
+            out.append((fn, payload))
+        elif _is_zip(fn, "", payload) or payload[:2] == b"PK":
+            out.extend(_rc_zip_pdfs(payload))
+    return out
+
+
+def _rc_mail_texts(msg):
+    subj = fr.dec(msg.get("Subject")) or ""
+    try:
+        body = "\n".join(_find_body_texts(msg))
+    except Exception:
+        body = ""
+    return _rc_norm(subj), _rc_norm(body)
+
+
+def _rc_fields(text):
+    low, up = _rc_amounts(text)
+    payers, payees = _rc_names(text)
+    serial, serial_multi = _rc_pick_serial(_rc_serials(text))
+    return {"low": low, "up": up, "payers": payers, "payees": payees,
+            "times": _rc_times(text), "serial": serial, "serial_multi": serial_multi,
+            "all_serials": [v for _p, v in _rc_serials(text)]}
+
+
+def _rc_is_receipt_text(t):
+    c = re.sub(r"\s+", "", t or "")
+    return "电子回单" in c or ("回单" in c and ("付款方" in c or "收款方" in c or "流水号" in c))
+
+
+class _Receipt:
+    def __init__(self):
+        self.serial = None
+        self.amount = None
+        self.payer = None
+        self.payee = None
+        self.lines = []
+        self.ocr = False
+
+
+def _rc_analyze_pdf(text, ocr):
+    """分析一份回单 PDF。返回 (_Receipt, 一致性提醒列表)。"""
+    r = _Receipt()
+    r.ocr = ocr
+    f = _rc_fields(text)
+    notes = []
+    unsure = []
+    masked = lambda n: any(ch in n for ch in "*＊×")
+
+    # 流水号
+    if f["serial_multi"]:
+        vals = []
+        best = min(p for p, _v in _rc_serials(text))
+        for p, v in _rc_serials(text):
+            if p == best and v not in vals:
+                vals.append(v)
+        notes.append("%s：流水号 %s" % (RECEIPT_INCONS_LINE, " / ".join(vals[:3])))
+    r.serial = f["serial"]
+
+    # 金额：小写之间、大写与小写
+    lows = []
+    for c in f["low"]:
+        if c not in lows:
+            lows.append(c)
+    ups = []
+    for u in f["up"]:
+        if u not in ups:
+            ups.append(u)
+    up_vals = []
+    up_bad = False
+    for u in ups:
+        c = cn_amount_to_cents(u)
+        if c is None:
+            up_bad = True
+        elif c not in up_vals:
+            up_vals.append(c)
+    if len(lows) > 1:
+        notes.append("%s：金额 %s" % (RECEIPT_INCONS_LINE, " / ".join(_rc_money(c) for c in lows[:3])))
+    if len(up_vals) > 1:
+        notes.append("%s：大写金额 %s" % (RECEIPT_INCONS_LINE, " / ".join(ups[:3])))
+    if lows and up_vals:
+        if any(u != lows[0] for u in up_vals) or len(lows) > 1 and any(l != up_vals[0] for l in lows):
+            notes.append(RECEIPT_UPPER_DIFF_LINE + "（大写 %s，小写 %s）" % (
+                "、".join(u for u in ups if cn_amount_to_cents(u) is not None)[:60],
+                " / ".join(_rc_money(c) for c in lows[:3])))
+    if up_bad:
+        unsure.append("大写金额")
+    if lows:
+        r.amount = lows[0] if len(lows) == 1 else None
+    elif len(up_vals) == 1 and not up_bad:
+        r.amount = up_vals[0]
+
+    # 付款方 / 收款方
+    for key, vals, label in (("payer", f["payers"], "付款方"), ("payee", f["payees"], "收款方")):
+        good = [v for v in vals if not masked(v)]
+        if len(good) > 1:
+            if ocr:
+                unsure.append(label)
+            else:
+                notes.append("%s：%s %s" % (RECEIPT_INCONS_LINE, label, " / ".join(good[:3])))
+        if len(good) == 1 and len(vals) == 1:
+            setattr(r, key, _rc_name_key(good[0]))
+        elif len(vals) > len(good):
+            unsure.append(label) if ocr else None
+
+    # 时间
+    ts = []
+    for t in f["times"]:
+        if t not in ts:
+            ts.append(t)
+    if len(ts) > 1 and any(not _rc_time_eq(ts[0], t) for t in ts[1:]):
+        if ocr:
+            unsure.append("时间")
+        else:
+            notes.append("%s：时间 %s" % (RECEIPT_INCONS_LINE, " / ".join(_rc_time_str(t) for t in ts[:3])))
+    r.fields = f
+    r.notes = notes
+    r.unsure = unsure
+    return r
+
+
+def _rc_compare_mail(r, mtext, multi):
+    """PDF 与邮件主题/正文比对。"""
+    notes, unsure = [], []
+    if multi:
+        return notes, unsure
+    mf = _rc_fields(mtext)
+    pf = r.fields
+    # 金额
+    m_low = list(dict.fromkeys(mf["low"]))
+    m_up = [cn_amount_to_cents(u) for u in dict.fromkeys(mf["up"])]
+    m_up_ok = [c for c in m_up if c is not None]
+    p_amt = []
+    if pf["low"]:
+        p_amt = list(dict.fromkeys(pf["low"]))
+    else:
+        p_amt = list(dict.fromkeys(c for c in (cn_amount_to_cents(u) for u in pf["up"]) if c is not None))
+    m_amt = m_low or m_up_ok
+    if p_amt and m_amt and len(p_amt) == 1:
+        if any(x != p_amt[0] for x in m_amt):
+            if m_low or not mf["up"]:
+                notes.append("%s：金额 邮件 %s / PDF %s" % (RECEIPT_INCONS_LINE,
+                             " / ".join(_rc_money(x) for x in m_amt[:3]), _rc_money(p_amt[0])))
+            else:
+                notes.append(RECEIPT_UPPER_DIFF_LINE + "（邮件大写 %s，PDF %s）" % ("、".join(mf["up"])[:40], _rc_money(p_amt[0])))
+        if not m_low and any(c is None for c in m_up):
+            unsure.append("金额")
+    # 流水号
+    if pf["serial"] and mf["all_serials"]:
+        ms = mf["serial"]
+        if ms and ms != pf["serial"] and pf["serial"] not in mf["all_serials"]:
+            notes.append("%s：流水号 邮件 %s / PDF %s" % (RECEIPT_INCONS_LINE, ms, pf["serial"]))
+    # 姓名
+    for key, label in (("payers", "付款方"), ("payees", "收款方")):
+        pv = [v for v in pf[key] if not any(ch in v for ch in "*＊×")]
+        mv = [v for v in mf[key] if not any(ch in v for ch in "*＊×")]
+        if len(pv) == 1 and mv:
+            if all(_rc_name_key(x) != _rc_name_key(pv[0]) for x in mv):
+                notes.append("%s：%s 邮件 %s / PDF %s" % (RECEIPT_INCONS_LINE, label, " / ".join(mv[:2]), pv[0]))
+    # 时间
+    pt = list(dict.fromkeys(pf["times"]))
+    mt = list(dict.fromkeys(mf["times"]))
+    if len(pt) == 1 and mt:
+        if all(not _rc_time_eq(pt[0], x) for x in mt):
+            notes.append("%s：时间 邮件 %s / PDF %s" % (RECEIPT_INCONS_LINE, " / ".join(_rc_time_str(x) for x in mt[:2]), _rc_time_str(pt[0])))
+    return notes, unsure
+
+
+def _rc_history_check(serial, email_id, mail_ts, amount, payer, payee, record=True):
+    """查重并记录。返回提醒行列表。只保存哈希。"""
+    sh = _rc_hash("serial|" + serial)
+    eh = _rc_hash("mail|" + email_id)
+    fh = {"a": _rc_hash("amt|%d" % amount) if amount is not None else "",
+          "p": _rc_hash("payer|" + payer) if payer else "",
+          "r": _rc_hash("payee|" + payee) if payee else ""}
+    result = {"lines": []}
+
+    def upd(st):
+        hist = st.get(RECEIPT_HIST_KEY)
+        if not isinstance(hist, dict):
+            hist = {}
+        occ = hist.get(sh)
+        if not isinstance(occ, list):
+            occ = []
+        occ = [o for o in occ if isinstance(o, dict) and o.get("e")]
+        mine = [o for o in occ if o.get("e") == eh]
+        others = [o for o in occ if o.get("e") != eh]
+        # 「之前」：邮件时间更早；时间相同或缺失时按记录先后
+        earlier = []
+        for o in others:
+            ot = o.get("t")
+            if mail_ts is not None and isinstance(ot, (int, float)):
+                if ot < mail_ts or (ot == mail_ts and not mine):
+                    earlier.append(o)
+                elif ot == mail_ts and mine and o.get("s", 0) < mine[0].get("s", 0):
+                    earlier.append(o)
+            elif not mine:
+                earlier.append(o)
+            elif o.get("s", 0) < mine[0].get("s", 0):
+                earlier.append(o)
+        if earlier:
+            prev = max(earlier, key=lambda o: (o.get("t") or 0, o.get("s", 0)))
+            pt = prev.get("t")
+            when = ""
+            if isinstance(pt, (int, float)):
+                when = datetime.fromtimestamp(pt, fr.BEIJING).strftime("%Y-%m-%d %H:%M")
+            line = RECEIPT_DUP_LINE + (("（上次出现：%s 北京时间）" % when) if when else "")
+            result["lines"].append(line)
+            diffs = []
+            for k, label in (("a", "金额"), ("p", "付款方"), ("r", "收款方")):
+                if fh[k] and prev.get(k) and fh[k] != prev.get(k):
+                    diffs.append(label)
+            if diffs:
+                result["lines"].append("%s：%s与上次不同" % (RECEIPT_DUP_DIFF_LINE, "、".join(diffs)))
+        if record and not mine:
+            seq = 1 + max([int(o.get("s", 0) or 0) for o in occ] + [int(hist.get("_seq", 0) or 0)])
+            hist["_seq"] = seq
+            ent = {"e": eh, "t": mail_ts, "s": seq}
+            ent.update(fh)
+            occ.append(ent)
+            hist[sh] = occ[-RECEIPT_MAX_OCC:]
+            keys = [k for k in hist if k != "_seq"]
+            if len(keys) > RECEIPT_MAX_SERIALS:
+                keys.sort(key=lambda k: max([o.get("s", 0) for o in hist[k] if isinstance(o, dict)] or [0]))
+                for k in keys[:len(keys) - RECEIPT_MAX_SERIALS]:
+                    hist.pop(k, None)
+            st[RECEIPT_HIST_KEY] = hist
+        elif record and sh not in hist:
+            pass
+
+    try:
+        update_state(upd)
+    except Exception as e:
+        log("提示：回单查重记录出错（%s）" % type(e).__name__)
+    return result["lines"]
+
+
+def receipt_reminders(msg, raw, uid=None):
+    """v33：返回这封邮件要显示的回单提醒行（没有则空列表）。"""
+    try:
+        return _receipt_reminders(msg, raw, uid)
+    except Exception as e:
+        log("提示：回单检查出错（%s）" % type(e).__name__)
+        return []
+
+
+def _receipt_reminders(msg, raw, uid=None):
+    subj, body = _rc_mail_texts(msg)
+    try:
+        names = _all_attachment_names(msg)
+    except Exception:
+        names = []
+    pdfs = _rc_mail_pdfs(msg)
+    reads = []
+    for fn, payload in pdfs:
+        if not payload:
+            reads.append((fn, "", False, False))
+            continue
+        try:
+            t, ocr, got = _rc_pdf_read(payload)
+        except Exception:
+            t, ocr, got = "", False, False
+        reads.append((fn, t, ocr, got))
+    try:
+        stmt = is_statement_mail(msg)
+    except Exception:
+        stmt = False
+    hint_blob = subj + "\n" + body + "\n" + "\n".join(names or []) + "\n" + "\n".join(fn or "" for fn, _p in pdfs)
+    hint_receipt = _rc_is_receipt_text(hint_blob) or "回单" in re.sub(r"\s+", "", hint_blob)
+    receipt_pdfs = [x for x in reads if _rc_is_receipt_text(x[1])]
+    if stmt and not receipt_pdfs and "电子回单" not in re.sub(r"\s+", "", hint_blob):
+        return []
+    if not receipt_pdfs and not hint_receipt:
+        return []
+    lines = []
+    if not receipt_pdfs:
+        return [RECEIPT_NO_SERIAL_LINE]
+    dt = mail_datetime_bj(msg.get("Date"), INTERNALDATES.get(uid) if uid is not None else None)
+    mail_ts = int(dt.timestamp()) if dt else None
+    email_id = hashlib.sha256(raw or b"").hexdigest()
+    mtext = subj + "\n" + body
+    multi = len(receipt_pdfs) > 1
+    any_serial = False
+    for fn, text, ocr, got in receipt_pdfs:
+        r = _rc_analyze_pdf(text, ocr)
+        prefix = ""
+        lines_r = list(r.notes)
+        n2, u2 = _rc_compare_mail(r, mtext, multi)
+        lines_r += n2
+        uns = list(r.unsure) + u2
+        if r.serial:
+            any_serial = True
+            lines_r += _rc_history_check(r.serial, email_id + ("|" + r.serial if multi else ""), mail_ts,
+                                         r.amount, r.payer, r.payee)
+        elif ocr:
+            lines_r.append("❔ 未能确认交易流水号，无法核对是否重复")
+        else:
+            lines_r.append(RECEIPT_NO_SERIAL_LINE)
+        if uns:
+            lines_r.append("%s（%s识别不清）" % (RECEIPT_UNSURE_LINE, "、".join(dict.fromkeys(uns))))
+        for ln in lines_r:
+            if ln not in lines:
+                lines.append(ln)
+    return lines
+
+
 def send_recent_mail(tg, chat_id, idx, raw, img_dir, tess, lang, uid=None):
     """v20 方案 B：一封邮件尽量只占一个气泡——有可发送的附件（或图片）时，把邮件信息放进第 1 个附件/图片的说明里；
     否则（没有附件、第 1 个附件过大/为空、说明超过 1024）先发文字消息，再照常发附件。
@@ -903,6 +1589,9 @@ def send_recent_mail(tg, chat_id, idx, raw, img_dir, tess, lang, uid=None):
         pl = payer_match_line()
         if pl not in text:
             text += "\n" + pl
+    # v33：回单重复 / 内容一致性提醒，紧跟主题，位于折叠块之外
+    for _rl in receipt_reminders(msg, raw, uid):
+        text += "\n" + _rl
     # v22：折叠详情放在最后，付款方提醒（如有）留在折叠块之外
     text += "\n" + quote
     quote_start = len(text) - len(quote)
