@@ -42,13 +42,19 @@ STATE_DIR = os.environ.get("STATE_DIR", ".state")
 # 以后更新版本时：改 APP_VERSION，并在 VERSION_CHANGELOGS 里加一条该版本的更新内容。
 # 旧版本的条目要保留：以前发出的提示消息会一直留在聊天里，点开时按按钮上的版本号显示对应内容。
 # 弹窗文字（answerCallbackQuery 的 text）最多 200 个字符，超出会被 Telegram 拒绝，所以会自动截断。
-APP_VERSION = "v34"
+APP_VERSION = "v35"
 VERSION_CHANGELOGS = {
     "v34": (
         "已更新到 v34\n\n"
         "本次更新内容：\n"
         "• 新增版本更新弹窗提醒（仅管理员可见，消息保留可随时再点开看）\n"
         "• 包含 v33 电子回单重复与内容一致性核对"
+    ),
+    "v35": (
+        "已更新到 v35\n\n"
+        "本次更新内容：\n"
+        "• 优化重复回单等提醒排版（短标题 + 缩进明细，不再断句折行）\n"
+        "• 包含 v34 版本更新弹窗与 v33 回单核对"
     ),
 }
 APP_CHANGELOG = VERSION_CHANGELOGS[APP_VERSION]
@@ -910,11 +916,11 @@ def is_statement_mail(msg):
 RECEIPT_HIST_KEY = "receipt_hist"
 RECEIPT_MAX_SERIALS = 3000      # 最多记住多少个流水号
 RECEIPT_MAX_OCC = 20           # 每个流水号最多记住多少次出现
-RECEIPT_DUP_LINE = "⚠️ 疑似重复回单：这个流水号之前出现过"
+RECEIPT_DUP_LINE = "⚠️ 疑似重复回单"  # v35：短标题，明细另起一行缩进
+RECEIPT_INDENT = "\u3000"  # v35：明细行前的全角空格
 RECEIPT_DUP_DIFF_LINE = "⚠️ 同一流水号内容不一致"
 RECEIPT_INCONS_LINE = "⚠️ 回单内容不一致"
-RECEIPT_UPPER_DIFF_LINE = "⚠️ 回单内容不一致：大写金额与小写金额不一致"
-RECEIPT_NO_SERIAL_LINE = "❔ 未能读取交易流水号，无法核对是否重复"
+RECEIPT_NO_SERIAL_LINE = "❔ 未能读取交易流水号\n\u3000无法核对是否重复"  # v35：短标题 + 缩进明细
 RECEIPT_UNSURE_LINE = "❔ 回单内容未能确认"
 
 _CN_DIGITS = {"零": 0, "〇": 0, "壹": 1, "贰": 2, "貳": 2, "叁": 3, "參": 3, "肆": 4, "伍": 5,
@@ -1338,7 +1344,7 @@ def _rc_analyze_pdf(text, ocr):
         for p, v in _rc_serials(text):
             if p == best and v not in vals:
                 vals.append(v)
-        notes.append("%s：流水号 %s" % (RECEIPT_INCONS_LINE, " / ".join(vals[:3])))
+        notes.append(_rc_incons("流水号：" + " / ".join(vals[:3])))
     r.serial = f["serial"]
 
     # 金额：小写之间、大写与小写
@@ -1359,14 +1365,14 @@ def _rc_analyze_pdf(text, ocr):
         elif c not in up_vals:
             up_vals.append(c)
     if len(lows) > 1:
-        notes.append("%s：金额 %s" % (RECEIPT_INCONS_LINE, " / ".join(_rc_money(c) for c in lows[:3])))
+        notes.append(_rc_incons("金额：" + " / ".join(_rc_money(c) for c in lows[:3])))
     if len(up_vals) > 1:
-        notes.append("%s：大写金额 %s" % (RECEIPT_INCONS_LINE, " / ".join(ups[:3])))
+        notes.append(_rc_incons("大写金额：" + " / ".join(ups[:3])))
     if lows and up_vals:
         if any(u != lows[0] for u in up_vals) or len(lows) > 1 and any(l != up_vals[0] for l in lows):
-            notes.append(RECEIPT_UPPER_DIFF_LINE + "（大写 %s，小写 %s）" % (
+            notes.append(_rc_incons("大小写金额不符（大写 %s / 小写 %s）" % (
                 "、".join(u for u in ups if cn_amount_to_cents(u) is not None)[:60],
-                " / ".join(_rc_money(c) for c in lows[:3])))
+                " / ".join(_rc_money(c) for c in lows[:3]))))
     if up_bad:
         unsure.append("大写金额")
     if lows:
@@ -1381,7 +1387,7 @@ def _rc_analyze_pdf(text, ocr):
             if ocr:
                 unsure.append(label)
             else:
-                notes.append("%s：%s %s" % (RECEIPT_INCONS_LINE, label, " / ".join(good[:3])))
+                notes.append(_rc_incons("%s：%s" % (label, " / ".join(good[:3]))))
         if len(good) == 1 and len(vals) == 1:
             setattr(r, key, _rc_name_key(good[0]))
         elif len(vals) > len(good):
@@ -1396,7 +1402,7 @@ def _rc_analyze_pdf(text, ocr):
         if ocr:
             unsure.append("时间")
         else:
-            notes.append("%s：时间 %s" % (RECEIPT_INCONS_LINE, " / ".join(_rc_time_str(t) for t in ts[:3])))
+            notes.append(_rc_incons("时间：" + " / ".join(_rc_time_str(t) for t in ts[:3])))
     r.fields = f
     r.notes = notes
     r.unsure = unsure
@@ -1423,31 +1429,68 @@ def _rc_compare_mail(r, mtext, multi):
     if p_amt and m_amt and len(p_amt) == 1:
         if any(x != p_amt[0] for x in m_amt):
             if m_low or not mf["up"]:
-                notes.append("%s：金额 邮件 %s / PDF %s" % (RECEIPT_INCONS_LINE,
-                             " / ".join(_rc_money(x) for x in m_amt[:3]), _rc_money(p_amt[0])))
+                notes.append(_rc_incons("金额：邮件 %s / PDF %s" % (
+                             " / ".join(_rc_money(x) for x in m_amt[:3]), _rc_money(p_amt[0]))))
             else:
-                notes.append(RECEIPT_UPPER_DIFF_LINE + "（邮件大写 %s，PDF %s）" % ("、".join(mf["up"])[:40], _rc_money(p_amt[0])))
+                notes.append(_rc_incons("大小写金额不符（邮件大写 %s / PDF %s）" % ("、".join(mf["up"])[:40], _rc_money(p_amt[0]))))
         if not m_low and any(c is None for c in m_up):
             unsure.append("金额")
     # 流水号
     if pf["serial"] and mf["all_serials"]:
         ms = mf["serial"]
         if ms and ms != pf["serial"] and pf["serial"] not in mf["all_serials"]:
-            notes.append("%s：流水号 邮件 %s / PDF %s" % (RECEIPT_INCONS_LINE, ms, pf["serial"]))
+            notes.append(_rc_incons("流水号：邮件 %s / PDF %s" % (ms, pf["serial"])))
     # 姓名
     for key, label in (("payers", "付款方"), ("payees", "收款方")):
         pv = [v for v in pf[key] if not any(ch in v for ch in "*＊×")]
         mv = [v for v in mf[key] if not any(ch in v for ch in "*＊×")]
         if len(pv) == 1 and mv:
             if all(_rc_name_key(x) != _rc_name_key(pv[0]) for x in mv):
-                notes.append("%s：%s 邮件 %s / PDF %s" % (RECEIPT_INCONS_LINE, label, " / ".join(mv[:2]), pv[0]))
+                notes.append(_rc_incons("%s：邮件 %s / PDF %s" % (label, " / ".join(mv[:2]), pv[0])))
     # 时间
     pt = list(dict.fromkeys(pf["times"]))
     mt = list(dict.fromkeys(mf["times"]))
     if len(pt) == 1 and mt:
         if all(not _rc_time_eq(pt[0], x) for x in mt):
-            notes.append("%s：时间 邮件 %s / PDF %s" % (RECEIPT_INCONS_LINE, " / ".join(_rc_time_str(x) for x in mt[:2]), _rc_time_str(pt[0])))
+            notes.append(_rc_incons("时间：邮件 %s / PDF %s" % (" / ".join(_rc_time_str(x) for x in mt[:2]), _rc_time_str(pt[0]))))
     return notes, unsure
+
+
+def _rc_incons(detail):
+    """v35：回单内容不一致提醒，短标题 + 缩进明细。"""
+    return "%s\n%s%s" % (RECEIPT_INCONS_LINE, RECEIPT_INDENT, detail)
+
+
+def _rc_dup_line(prev_t, mail_ts):
+    """v35：疑似重复回单提醒。上次出现时间按北京时间显示；
+    与当前邮件同一年（当前邮件年份未知时与当前北京时间年份比）只显示 MM-DD HH:MM，跨年显示 YYYY-MM-DD HH:MM。"""
+    if not isinstance(prev_t, (int, float)):
+        return "%s\n%s同流水号之前已出现过" % (RECEIPT_DUP_LINE, RECEIPT_INDENT)
+    prev_dt = datetime.fromtimestamp(prev_t, fr.BEIJING)
+    if isinstance(mail_ts, (int, float)):
+        cur_year = datetime.fromtimestamp(mail_ts, fr.BEIJING).year
+    else:
+        cur_year = datetime.now(fr.BEIJING).year
+    fmt = "%m-%d %H:%M" if prev_dt.year == cur_year else "%Y-%m-%d %H:%M"
+    return "%s\n%s上次出现：%s（同流水号）" % (RECEIPT_DUP_LINE, RECEIPT_INDENT, prev_dt.strftime(fmt))
+
+
+def _rc_merge_titles(lines):
+    """v35：相邻的同类提醒（如多条「回单内容不一致」）合并为一个短标题，下面每条明细各占一行并缩进。"""
+    out = []
+    for ln in lines:
+        if out and "\n" in ln and "\n" in out[-1]:
+            t_prev, d_prev = out[-1].split("\n", 1)
+            t_cur, d_cur = ln.split("\n", 1)
+            if t_prev == t_cur == RECEIPT_INCONS_LINE:
+                have = d_prev.split("\n")
+                add = [d for d in d_cur.split("\n") if d not in have]
+                if add:
+                    out[-1] = out[-1] + "\n" + "\n".join(add)
+                continue
+        if ln not in out:
+            out.append(ln)
+    return out
 
 
 def _rc_history_check(serial, email_id, mail_ts, amount, payer, payee, record=True):
@@ -1485,17 +1528,13 @@ def _rc_history_check(serial, email_id, mail_ts, amount, payer, payee, record=Tr
         if earlier:
             prev = max(earlier, key=lambda o: (o.get("t") or 0, o.get("s", 0)))
             pt = prev.get("t")
-            when = ""
-            if isinstance(pt, (int, float)):
-                when = datetime.fromtimestamp(pt, fr.BEIJING).strftime("%Y-%m-%d %H:%M")
-            line = RECEIPT_DUP_LINE + (("（上次出现：%s 北京时间）" % when) if when else "")
-            result["lines"].append(line)
+            result["lines"].append(_rc_dup_line(pt, mail_ts))
             diffs = []
             for k, label in (("a", "金额"), ("p", "付款方"), ("r", "收款方")):
                 if fh[k] and prev.get(k) and fh[k] != prev.get(k):
                     diffs.append(label)
             if diffs:
-                result["lines"].append("%s：%s与上次不同" % (RECEIPT_DUP_DIFF_LINE, "、".join(diffs)))
+                result["lines"].append("%s\n%s%s与上次不同" % (RECEIPT_DUP_DIFF_LINE, RECEIPT_INDENT, "、".join(diffs)))
         if record and not mine:
             seq = 1 + max([int(o.get("s", 0) or 0) for o in occ] + [int(hist.get("_seq", 0) or 0)])
             hist["_seq"] = seq
@@ -1577,15 +1616,15 @@ def _receipt_reminders(msg, raw, uid=None):
             lines_r += _rc_history_check(r.serial, email_id + ("|" + r.serial if multi else ""), mail_ts,
                                          r.amount, r.payer, r.payee)
         elif ocr:
-            lines_r.append("❔ 未能确认交易流水号，无法核对是否重复")
+            lines_r.append("❔ 未能确认交易流水号\n\u3000无法核对是否重复")
         else:
             lines_r.append(RECEIPT_NO_SERIAL_LINE)
         if uns:
-            lines_r.append("%s（%s识别不清）" % (RECEIPT_UNSURE_LINE, "、".join(dict.fromkeys(uns))))
+            lines_r.append("%s\n%s%s识别不清" % (RECEIPT_UNSURE_LINE, RECEIPT_INDENT, "、".join(dict.fromkeys(uns))))
         for ln in lines_r:
             if ln not in lines:
                 lines.append(ln)
-    return lines
+    return _rc_merge_titles(lines)
 
 
 def send_recent_mail(tg, chat_id, idx, raw, img_dir, tess, lang, uid=None):
